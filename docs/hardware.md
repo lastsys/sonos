@@ -7,8 +7,9 @@ inferred or unknown, it says so.
 
 ## Related models
 
-The stock firmware image on this unit is shared by three products. Its audio driver checks the model number
-in the unit's factory data, accepts only 16 and 17, and then looks at the submodel:
+The stock firmware image on this unit is shared by three products. Every unit has two internal Sonos numbers in
+its factory data, a model and a submodel. The ZP120 is model 16, submodel 3. The stock audio driver runs only on
+models 16 and 17, and the submodel tells it which product it is on. It isn't known what model 17 is.
 
 | Submodel | Name in the stock driver | Product                   |
 | -------- | ------------------------ | ------------------------- |
