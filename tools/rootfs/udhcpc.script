@@ -1,0 +1,61 @@
+#!/bin/sh
+# udhcpc hook, installed as /usr/share/udhcpc/wembley.script and started by /sbin/wembley-boot.
+#
+# Unlike busybox's default script, it adds the lease beside the interface's other addresses
+# and never removes them, so the bench address 169.254.1.1 and ETH1_ADDR always stay. Only
+# the address it added itself is replaced or dropped. Wired routes get metric 10 and Wi-Fi 20,
+# so the wired port wins when both are up. DNS servers go to /run/resolv.conf, tagged with the
+# interface so each one's entries can be replaced on their own.
+#
+# udhcpc sets: interface, ip, mask (prefix length), router, dns, domain.
+
+RUN=${WEMBLEY_RUN:-/run}
+STATE=$RUN/udhcpc.$interface.addr
+RESOLV=$RUN/resolv.conf
+
+case "$interface" in
+wlan*) metric=20 ;;
+*) metric=10 ;;
+esac
+
+drop_resolv() {
+	[ -f "$RESOLV" ] || return 0
+	grep -v "# $interface\$" "$RESOLV" >"$RESOLV.new"
+	mv -f "$RESOLV.new" "$RESOLV"
+}
+
+drop_lease() {
+	if [ -f "$STATE" ]; then
+		read -r old <"$STATE"
+		ip addr del "$old" dev "$interface" 2>/dev/null
+		rm -f "$STATE"
+	fi
+	ip route del default dev "$interface" 2>/dev/null
+	drop_resolv
+}
+
+case "$1" in
+deconfig)
+	ip link set "$interface" up
+	drop_lease
+	;;
+bound | renew)
+	new=$ip/${mask:-24}
+	if [ -f "$STATE" ]; then
+		read -r old <"$STATE"
+		[ "$old" = "$new" ] || drop_lease
+	fi
+	ip addr replace "$new" dev "$interface" metric "$metric" || exit 1
+	echo "$new" >"$STATE"
+	ip route del default dev "$interface" 2>/dev/null
+	for r in $router; do
+		ip route add default via "$r" dev "$interface" metric "$metric" && break
+	done
+	drop_resolv
+	[ -n "$domain" ] && echo "search $domain # $interface" >>"$RESOLV"
+	for d in $dns; do
+		echo "nameserver $d # $interface" >>"$RESOLV"
+	done
+	;;
+esac
+exit 0

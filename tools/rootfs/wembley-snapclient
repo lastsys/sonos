@@ -1,0 +1,53 @@
+#!/bin/sh
+# Keep snapclient running in the background. Started once by /sbin/wembley-boot when
+# SNAPCAST_SERVER is set in /data/wembley.conf; returns at once.
+#
+# Usage: wembley-snapclient <tcp://host:port> <latency_ms>
+#
+# Playback goes to ALSA's "default" device (the plug layer converts to the DAI's S32_BE).
+# Snapcast's volume and mute drive the codec's Speaker attenuator and soft mute. The
+# kernel powers the amplifier while a stream is open and mutes it when snapclient closes
+# the device. The client's name on the server is the unit's hostname (HOSTNAME in
+# wembley.conf).
+#
+# Its ID on the server is the factory MAC (wembley-mac 0), not the MAC of the interface the
+# unit happens to reach the server through: Wi-Fi uses the factory MAC + 1, so without this a
+# unit moved between cable and Wi-Fi showed up as a new client, without its name, volume or
+# group. Where the factory MAC can't be read, snapclient picks its default (the interface's).
+#
+# It keeps time by steering the audio clock (tools/snapcast/clock_steer.hpp). The learned setting
+# is kept in /data/audio-clock, written at most daily and only with playback stopped. A kernel
+# without the control, or no /data, only costs that: snapclient then drops samples as usual.
+
+URL=$1
+LATENCY=${2:-0}
+CLOCK_STATE=${WEMBLEY_DATA:-/data}/audio-clock
+LOG=${WEMBLEY_RUNTIME:-/tmp}/snapclient.log
+SNAPCLIENT=${WEMBLEY_SNAPCLIENT_BIN:-/usr/bin/snapclient}
+RESTART_DELAY=${WEMBLEY_SNAPCLIENT_DELAY:-5}
+MAC_TOOL=${WEMBLEY_MAC:-/sbin/wembley-mac}
+HOST_ID=$("$MAC_TOOL" 0 2>/dev/null) || HOST_ID=
+
+supervise() {
+	while :; do
+		# /tmp is RAM: keep at most two small logs.
+		if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 65536 ]; then
+			mv -f "$LOG" "$LOG.old"
+		fi
+		# To the file and to syslog. If logger can't run, cat keeps draining the pipe, so
+		# snapclient never blocks or dies on its own log.
+		{
+			"$SNAPCLIENT" --logsink stderr --logfilter '*:notice' \
+				--player "alsa:clock_steer=$CLOCK_STATE" --mixer hardware:Speaker \
+				${HOST_ID:+--hostID} ${HOST_ID:+"$HOST_ID"} --latency "$LATENCY" "$URL" 2>&1
+			echo "wembley-snapclient: snapclient exited ($?), restarting"
+		} | tee -a "$LOG" | { logger -t snapclient -p daemon.notice 2>/dev/null; cat >/dev/null; }
+		sleep "$RESTART_DELAY"
+	done
+}
+
+[ -n "$URL" ] || {
+	echo "usage: wembley-snapclient <tcp://host:port> <latency_ms>" >&2
+	exit 2
+}
+supervise </dev/null >/dev/null 2>&1 &

@@ -1,0 +1,19 @@
+SPDX-License-Identifier: GPL-2.0
+
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1822,7 +1822,13 @@
+ 	struct sched_dl_entity *dl_se;
+ 
+ 	for_each_online_cpu(cpu) {
+-		u64 runtime =  50 * NSEC_PER_MSEC;
++		/*
++		 * Wembley: no fair server. With its 50 ms budget, a normal task that
++		 * rarely runs gets ahead of a real-time thread for up to 50 ms, against
++		 * a 60 ms audio ring. A runaway real-time thread now starves the
++		 * watchdog daemon too, so the softdog resets the unit.
++		 */
++		u64 runtime = 0;
+ 		u64 period = 1000 * NSEC_PER_MSEC;
+ 
+ 		rq = cpu_rq(cpu);

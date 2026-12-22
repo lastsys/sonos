@@ -1,0 +1,101 @@
+SPDX-License-Identifier: GPL-2.0
+
+--- a/drivers/i2c/busses/i2c-cpm.c
++++ b/drivers/i2c/busses/i2c-cpm.c
+@@ -101,6 +101,7 @@
+ 	int version; /* CPM1=1, CPM2=2 */
+ 	int irq;
+ 	int cp_command;
++	u8 last_events;
+ 	int freq;
+ 	struct i2c_reg __iomem *i2c_reg;
+ 	struct i2c_ram __iomem *i2c_ram;
+@@ -126,5 +127,6 @@
+ 	/* Clear interrupt. */
+ 	i = in_8(&i2c_reg->i2cer);
++	WRITE_ONCE(cpm->last_events, READ_ONCE(cpm->last_events) | i);
+ 	out_8(&i2c_reg->i2cer, i);
+ 
+ 	dev_dbg(&adap->dev, "Interrupt: %x\n", i);
+@@ -256,6 +258,16 @@
+ 	rb = (u_char *) (((uint) rb + 1) & ~1);
+ 
+ 	eieio();
++	/* Collision/underrun also terminate reads. Do not return EAGAIN:
++	 * that would let the I2C core silently retry this diagnostic. */
++	if (in_be16(&tbdf->cbd_sc) & BD_SC_CL) {
++		dev_err(&adap->dev, "I2C transfer: collision\n");
++		return -EIO;
++	}
++	if (in_be16(&tbdf->cbd_sc) & BD_SC_UN) {
++		dev_err(&adap->dev, "I2C transfer: underrun\n");
++		return -EIO;
++	}
+ 	if (pmsg->flags & I2C_M_RD) {
+ 		dev_dbg(&adap->dev, "tx sc 0x%04x, rx sc 0x%04x\n",
+ 			in_be16(&tbdf->cbd_sc), in_be16(&rbdf->cbd_sc));
+@@ -333,6 +346,7 @@
+ 			rptr++;
+ 		tptr++;
+ 	}
++	WRITE_ONCE(cpm->last_events, 0);
+ 	/* Start transfer now */
+ 	/* Enable RX/TX/Error interupts */
+ 	out_8(&i2c_reg->i2cmr, I2CER_TXE | I2CER_TXB | I2CER_RXB);
+@@ -351,7 +365,8 @@
+ 		pmsg = &msgs[tptr];
+ 		if (pmsg->flags & I2C_M_RD)
+ 			ret = wait_event_timeout(cpm->i2c_wait,
+-				(in_be16(&tbdf[tptr].cbd_sc) & BD_SC_NAK) ||
++				(in_be16(&tbdf[tptr].cbd_sc) &
++				 (BD_SC_NAK | BD_SC_CL | BD_SC_UN)) ||
+ 				!(in_be16(&rbdf[rptr].cbd_sc) & BD_SC_EMPTY),
+ 				1 * HZ);
+ 		else
+@@ -384,6 +399,15 @@
+ 	return (num);
+ 
+ out_err:
++	/* Capture before force_close clears events/masks. First descriptors
++	 * are sufficient for the one-message Wembley diagnostic helper. */
++	dev_err(&adap->dev,
++		"I2C failure %d: events=%02x tx0=%04x rx0=%04x com=%02x mod=%02x brg=%02x tbptr=%04x rbptr=%04x\n",
++		ret, READ_ONCE(cpm->last_events),
++		in_be16(&tbdf[0].cbd_sc), in_be16(&rbdf[0].cbd_sc),
++		in_8(&i2c_reg->i2com), in_8(&i2c_reg->i2mod),
++		in_8(&i2c_reg->i2brg),
++		in_be16(&i2c_ram->tbptr), in_be16(&i2c_ram->rbptr));
+ 	cpm_i2c_force_close(adap);
+ #ifdef I2C_CHIP_ERRATA
+ 	/*
+@@ -554,7 +580,9 @@
+ 		(u8 __iomem *)cpm->tbase - DPRAM_BASE,
+ 		(u8 __iomem *)cpm->rbase - DPRAM_BASE);
+ 
+-	cpm_command(cpm->cp_command, CPM_CR_INIT_TRX);
++	ret = cpm_command(cpm->cp_command, CPM_CR_INIT_TRX);
++	if (ret)
++		goto out_muram;
+ 
+ 	/*
+ 	 * Select an invalid address. Just make sure we don't use loopback mode
+@@ -570,6 +598,19 @@
+ 	out_8(&cpm->i2c_reg->i2brg, brg);
+ 
+ 	out_8(&cpm->i2c_reg->i2mod, 0x00);
++	/* Local RAM-boot diagnostic, not a generic upstream DT binding.
++	 * Reproduce audiodev.o: FLT=1, PDIV=01, BRG=11. With a 25MHz
++	 * BRGCLK this is 25MHz / 16 / (2*(11+3+2)) = 48,828Hz. */
++	if (of_property_read_bool(ofdev->dev.of_node,
++				  "sonos,stock-i2c-timing")) {
++		if (cpm->version != 2 || get_brgfreq() != 25000000) {
++			dev_err(&ofdev->dev, "stock timing requires CPM2/25MHz BRGCLK\n");
++			ret = -EINVAL;
++			goto out_muram;
++		}
++		out_8(&cpm->i2c_reg->i2brg, 0x0b);
++		out_8(&cpm->i2c_reg->i2mod, 0x0a);
++	}
+ 	out_8(&cpm->i2c_reg->i2com, I2COM_MASTER);
+ 
+ 	/* Disable interrupts. */

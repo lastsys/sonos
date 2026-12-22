@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Sonos ZP120 (Wembley) — mainline Linux 6.18.68 (MPC8272, ppc32 BE)
+# Generated from ep8248e_defconfig + wembley additions; built by
+# tools/kernel/build-kernel.sh.
+#
+CONFIG_SYSVIPC=y
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_LOG_BUF_SHIFT=14
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_EXPERT=y
+
+# CONFIG_PPC_CHRP is not set
+# CONFIG_PPC_PMAC is not set
+CONFIG_PPC_82xx=y
+CONFIG_WEMBLEY=y
+# CONFIG_SECCOMP is not set
+CONFIG_PARTITION_ADVANCED=y
+CONFIG_BINFMT_MISC=y
+CONFIG_NET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+CONFIG_INET=y
+CONFIG_IP_MULTICAST=y
+CONFIG_IP_PNP=y
+CONFIG_IP_PNP_DHCP=y
+CONFIG_IP_PNP_BOOTP=y
+CONFIG_SYN_COOKIES=y
+
+CONFIG_PCI=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_MTD=y
+CONFIG_MTD_BLOCK=y
+CONFIG_MTD_CFI=y
+CONFIG_MTD_CFI_ADV_OPTIONS=y
+CONFIG_MTD_CFI_GEOMETRY=y
+# CONFIG_MTD_MAP_BANK_WIDTH_1 is not set
+# CONFIG_MTD_MAP_BANK_WIDTH_2 is not set
+# CONFIG_MTD_CFI_I1 is not set
+CONFIG_MTD_CFI_AMDSTD=y
+CONFIG_MTD_RAW_NAND=y
+CONFIG_MTD_NAND_WEMBLEY=y
+
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_BLK_DEV_RAM=y
+CONFIG_NETDEVICES=y
+CONFIG_FS_ENET=y
+# CONFIG_FS_ENET_HAS_SCC is not set
+CONFIG_DAVICOM_PHY=y
+
+# CONFIG_INPUT is not set
+# CONFIG_SERIO is not set
+# CONFIG_VT is not set
+CONFIG_SERIAL_CPM=y
+CONFIG_SERIAL_CPM_CONSOLE=y
+CONFIG_I2C=y
+CONFIG_I2C_CHARDEV=y
+CONFIG_I2C_GPIO=y
+CONFIG_I2C_CPM=y
+# CONFIG_HWMON is not set
+
+CONFIG_SND_SOC_WEMBLEY_AUDIO=y
+
+CONFIG_COMMON_CLK=y
+CONFIG_AUTOFS_FS=y
+CONFIG_PROC_KCORE=y
+CONFIG_TMPFS=y
+CONFIG_JFFS2_FS=y
+CONFIG_JFFS2_FS_WRITEBUFFER=y
+CONFIG_JFFS2_SUMMARY=y
+CONFIG_CRAMFS=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XZ=y
+
+CONFIG_ROOT_NFS=y
+CONFIG_NLS=y
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ASCII=y
+CONFIG_NLS_ISO8859_1=y
+CONFIG_NLS_UTF8=y
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+CONFIG_MAGIC_SYSRQ=y
+
+# PPC early debug via CPM UART (udbg) — writes from the first kernel
+# instructions through the SMC2 buffer descriptors, before any driver init
+CONFIG_PPC_EARLY_DEBUG=y
+CONFIG_PPC_EARLY_DEBUG_CPM=y
+CONFIG_PPC_EARLY_DEBUG_CPM_ADDR=0xf0000088
+# No MDIO answers on this board, and the links are fixed.
+# CONFIG_FS_ENET_MDIO_FCC is not set
+# Left out to fit the kernel slot.
+# CONFIG_MODULES is not set
+CONFIG_WLAN=y
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_ATH_CARDS=n
+CONFIG_ATH5K=n
+CONFIG_ATH9K=y
+CONFIG_ATH9K_PCI=y
+CONFIG_ATH9K_BTCOEX_SUPPORT=n
+CONFIG_IPV6=n
+CONFIG_IPV6_SIT=n
+CONFIG_NETFILTER=n
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_FSL_CPM2=n
+CONFIG_USB=n
+CONFIG_USB_SUPPORT=n
+CONFIG_NFS_FS=n
+CONFIG_NFS_V4=n
+CONFIG_KALLSYMS_ALL=n
+CONFIG_MTD_UBI=n
+CONFIG_DEBUG_INFO_NONE=y
+
+# === boot NOR access (in-circuit loader patching) ===
+CONFIG_MTD_CFI=y
+CONFIG_MTD_CFI_AMDSTD=y
+CONFIG_MTD_GEN_PROBE=y
+CONFIG_MTD_MAP_BANK_WIDTH_1=y
+CONFIG_MTD_CFI_I1=y
+CONFIG_MTD_PHYSMAP=y
+CONFIG_MTD_PHYSMAP_OF=y
+
+# === front panel: buttons via gpio-keys(-polled), LED class ===
+CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
+CONFIG_INPUT_KEYBOARD=y
+CONFIG_KEYBOARD_GPIO=y
+CONFIG_KEYBOARD_GPIO_POLLED=y
+CONFIG_NEW_LEDS=y
+CONFIG_LEDS_CLASS=y
+CONFIG_LEDS_GPIO=y
+
+# === codec: the machine driver selects this; stated so a stale tree can't miss it ===
+CONFIG_SND_SOC_AK4626A=y
+
+# === safe RAM boot ===
+# build-kernel.sh appends CONFIG_INITRAMFS_SOURCE, which needs an absolute path.
+# A panic reboots into the NAND autoboot, so a unit recovers alone. Only for units whose
+# NAND holds a safe kernel: elsewhere a RAM-boot panic would run the unsafe on-flash init.
+CONFIG_PANIC_TIMEOUT=10
+# The initramfs costs ~350 KB; these keep the image inside the 4.5 MiB slot.
+CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
+CONFIG_VGA_ARB=n
+# Reboots on hung userspace; /sbin/wembley-boot starts the daemon that feeds it. The
+# hardware watchdog can't be used: U-Boot leaves SYPCR's SWE off, and it's write-once.
+CONFIG_WATCHDOG=y
+CONFIG_SOFT_WATCHDOG=y
+# A serial BREAK, such as unplugging the cable, must not act as a sysrq.
+# CONFIG_MAGIC_SYSRQ_SERIAL is not set
+
+# Squashfs decompresses a whole 128 KiB block in the kernel, which held off every task for
+# up to 59 ms under PREEMPT_NONE, nearly the 60 ms audio ring.
+CONFIG_PREEMPT=y
+# CONFIG_PREEMPT_DYNAMIC is not set
+# Unused: the root is squashfs and /data is JFFS2. This pays for preemption in the slot.
+# CONFIG_EXT2_FS is not set
+# CONFIG_EXT4_FS is not set
+
+# Both RJ45s as one bridge with STP, as stock. Snooping off: flood multicast.
+CONFIG_BRIDGE=y
+CONFIG_BRIDGE_IGMP_SNOOPING=n
+# Playback, with the amp executor on the real pins following the stream.
+CONFIG_SND_SOC_WEMBLEY_AMP=y
+CONFIG_SND_SOC_WEMBLEY_AMP_LIVE=y
+CONFIG_SND_SOC_WEMBLEY_PCM=y

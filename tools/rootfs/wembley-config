@@ -1,0 +1,343 @@
+#!/bin/sh
+# Read and change /data/wembley.conf, with the same validation as the boot (wembley-conf.sh).
+# Changes apply at the next boot. Used over SSH by the maintenance tool.
+#
+#   wembley-config show
+#     One line per setting in the file: "ok KEY=value", "invalid KEY=value", "unknown KEY",
+#     "secret KEY" (a valid WIFI_PSK: its value is never shown), "invalid KEY" (for an invalid
+#     secret), "malformed N" (line N has no '='). Then "trial pending" while one is.
+#
+#   wembley-config set [--check] [--no-trial] < changes
+#     Changes are "KEY=value" lines on stdin, so a passphrase stays out of the command line;
+#     "KEY=" removes the key. Every line is checked first: one unknown key or invalid value and
+#     nothing is written ("unknown KEY", "invalid KEY", exit 1). Prints "changed KEY" for each
+#     key whose value changes, or "unchanged" and writes nothing. --check stops after that.
+#     The file is replaced in one rename and the old one kept as wembley.conf.prev; comments
+#     and the order of lines stay. If a key that decides how the unit is reached changes
+#     (NETWORK, ETH_DHCP, WIFI_*, SSH_PASSWORD), a trial starts ("trial SECONDS"): after the next boot the
+#     change has to be confirmed within that time, or the unit goes back to the file it had
+#     before the trial and reboots. Any change made while a trial is pending joins it ("trial
+#     SECONDS" again, counted from the next boot). --no-trial keeps everything as it now is, and
+#     ends a pending trial. SSH_PASSWORD=off is refused while
+#     no usable SSH key is installed.
+#
+#   wembley-config confirm
+#     Ends a pending trial ("confirmed", or "no trial").
+#
+#   wembley-config trial-watch
+#     Run by wembley-boot when a trial is pending: returns at once and waits in the background.
+#
+# Exit status: 0 done, 1 refused or failed, 2 usage error.
+
+DATA=${WEMBLEY_DATA:-/data}
+CONF_LIB=${WEMBLEY_CONF_LIB:-/lib/wembley/conf.sh}
+TRIAL_SECONDS=${WEMBLEY_TRIAL_SECONDS:-600}
+REBOOT=${WEMBLEY_REBOOT:-reboot}
+
+CONF=$DATA/wembley.conf
+PREV=$CONF.prev
+TRIAL=$CONF.trial
+REJECTED=$CONF.rejected
+
+if [ ! -r "$CONF_LIB" ]; then
+	echo "wembley-config: $CONF_LIB missing" >&2
+	exit 1
+fi
+# shellcheck source=wembley-conf.sh
+. "$CONF_LIB"
+
+usage() {
+	echo "usage: wembley-config show | set [--check] [--no-trial] | confirm" >&2
+	exit 2
+}
+
+# The last value a file gives KEY, as the boot applies them in order. Status 1 if none.
+value_in() (
+	found=1
+	[ -r "$2" ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		"$1="*)
+			value=${line#*=}
+			found=0
+			;;
+		esac
+	done <"$2"
+	[ "$found" -eq 0 ] && printf '%s' "$value"
+	return "$found"
+)
+
+show() {
+	n=0
+	if [ -r "$CONF" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			n=$((n + 1))
+			case "$line" in
+			'' | \#*) continue ;;
+			*=*) ;;
+			*)
+				echo "malformed $n"
+				continue
+				;;
+			esac
+			key=${line%%=*}
+			value=${line#*=}
+			conf_check "$key" "$value"
+			case $? in
+			0)
+				if conf_secret "$key"; then
+					echo "secret $key"
+				else
+					echo "ok $key=$value"
+				fi
+				;;
+			1)
+				if conf_secret "$key"; then
+					echo "invalid $key"
+				else
+					echo "invalid $key=$value"
+				fi
+				;;
+			*) echo "unknown $key" ;;
+			esac
+		done <"$CONF"
+	fi
+	[ -e "$TRIAL" ] && echo "trial pending"
+	return 0
+}
+
+same() {
+	[ "$(cat "$1")" = "$(cat "$2")" ]
+}
+
+cannot_write() {
+	rm -f "$CONF.new"
+	echo "could not write to $1 (is it full?), the settings are unchanged"
+	exit 1
+}
+
+set_config() {
+	trial_started=
+	check_only=
+	trial=1
+	for arg in "$@"; do
+		case "$arg" in
+		--check) check_only=1 ;;
+		--no-trial) trial= ;;
+		*) usage ;;
+		esac
+	done
+	umask 077
+	work=$(mktemp -d "${TMPDIR:-/tmp}/wembley-config.XXXXXX") || exit 1
+	trap 'rm -rf "$work"' EXIT
+	changes=$work/changes
+
+	# Read and check every change first.
+	bad=
+	seen=" "
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'') continue ;;
+		*=*) ;;
+		*)
+			echo "malformed line"
+			bad=1
+			continue
+			;;
+		esac
+		key=${line%%=*}
+		value=${line#*=}
+		case "$seen" in
+		*" $key "*)
+			echo "duplicate $key"
+			bad=1
+			continue
+			;;
+		esac
+		case "$key" in
+		'' | *[!A-Za-z0-9_]*)
+			echo "malformed line"
+			bad=1
+			continue
+			;;
+		esac
+		# An empty value removes the key, also one the boot doesn't know.
+		if [ -n "$value" ]; then
+			conf_check "$key" "$value"
+			case $? in
+			0) ;;
+			1)
+				echo "invalid $key"
+				bad=1
+				continue
+				;;
+			*)
+				echo "unknown $key"
+				bad=1
+				continue
+				;;
+			esac
+		fi
+		if [ "$line" = SSH_PASSWORD=off ] && ! ssh_key_installed "$DATA/ssh"; then
+			echo "SSH_PASSWORD=off needs an SSH key in $DATA/ssh/authorized_keys first"
+			bad=1
+			continue
+		fi
+		seen="$seen$key "
+		printf '%s\n' "$line" >>"$changes" || cannot_write "$work"
+	done
+	[ -z "$bad" ] || exit 1
+	[ -s "$changes" ] || {
+		echo "unchanged"
+		exit 0
+	}
+
+	# Which keys change their value.
+	changed=
+	network=
+	while IFS= read -r line; do
+		key=${line%%=*}
+		value=${line#*=}
+		if old=$(value_in "$key" "$CONF"); then
+			[ -n "$value" ] && [ "$old" = "$value" ] && continue
+		else
+			[ -z "$value" ] && continue
+		fi
+		echo "changed $key"
+		changed=1
+		conf_network "$key" && network=1
+	done <"$changes"
+	if [ -z "$changed" ]; then
+		echo "unchanged"
+		[ -n "$trial" ] || [ -n "$check_only" ] || { rm -f "$TRIAL"; sync; }
+		exit 0
+	fi
+	[ -z "$check_only" ] || exit 0
+
+	# The new file: each changed key where it first was, its other lines dropped, new keys
+	# at the end. Everything else as it was.
+	new=$CONF.new
+	(
+		done_keys=" "
+		if [ -r "$CONF" ]; then
+			while IFS= read -r line || [ -n "$line" ]; do
+				key=
+				case "$line" in
+				'' | \#*) ;;
+				*=*) key=${line%%=*} ;;
+				esac
+				if [ -n "$key" ] && value=$(value_in "$key" "$changes"); then
+					case "$done_keys" in
+					*" $key "*) ;;
+					*)
+						if [ -n "$value" ]; then
+							printf '%s=%s\n' "$key" "$value" || exit 1
+						fi
+						done_keys="$done_keys$key "
+						;;
+					esac
+					continue
+				fi
+				printf '%s\n' "$line" || exit 1
+			done <"$CONF"
+		fi
+		while IFS= read -r line; do
+			key=${line%%=*}
+			value=${line#*=}
+			case "$done_keys" in
+			*" $key "*) continue ;;
+			esac
+			if [ -n "$value" ]; then
+				printf '%s\n' "$line" || exit 1
+			fi
+		done <"$changes"
+		exit 0
+	) >"$work/new" || cannot_write "$work"
+	# A full /data must not cost the settings: read it back before it replaces them.
+	cat "$work/new" >"$new" && sync && same "$work/new" "$new" || cannot_write "$DATA"
+
+	# The file before the change, unless a trial is pending: then the one from before the
+	# trial stays, the last that was confirmed.
+	if [ ! -e "$TRIAL" ]; then
+		rm -f "$PREV"
+		if [ -e "$CONF" ]; then
+			# Under umask 077: it holds the passphrase too.
+			cp "$CONF" "$PREV" && same "$CONF" "$PREV" || cannot_write "$DATA"
+		else
+			: >"$PREV" || cannot_write "$DATA"
+		fi
+	fi
+	if [ -n "$trial" ] && { [ -n "$network" ] || [ -e "$TRIAL" ]; }; then
+		# A new mark each time: a timer already running for an earlier one lets this one be.
+		mark=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$ $(date +%s)")
+		echo "$mark" >"$TRIAL.new" && [ "$(cat "$TRIAL.new")" = "$mark" ] && mv -f "$TRIAL.new" "$TRIAL" || {
+			rm -f "$TRIAL.new"
+			cannot_write "$DATA"
+		}
+		trial_started=1
+	fi
+	mv -f "$new" "$CONF" || cannot_write "$DATA"
+	[ -n "$trial" ] || rm -f "$TRIAL"
+	sync
+	[ -n "$trial_started" ] && echo "trial $TRIAL_SECONDS"
+	exit 0
+}
+
+confirm() {
+	if [ -e "$TRIAL" ]; then
+		rm -f "$TRIAL" && sync && echo "confirmed"
+	else
+		echo "no trial"
+	fi
+}
+
+# Back to the file from before the trial; the rejected one is kept for a look.
+roll_back() {
+	[ -e "$TRIAL" ] || return 0
+	if [ -e "$PREV" ]; then
+		(umask 077 && rm -f "$REJECTED" && cp "$CONF" "$REJECTED" && same "$CONF" "$REJECTED") 2>/dev/null ||
+			rm -f "$REJECTED"
+		# A rename: it also works when /data is full.
+		if ! mv -f "$PREV" "$CONF"; then
+			logger -t wembley-config "trial not confirmed, but the previous settings can't be restored" 2>/dev/null
+			return 1
+		fi
+		sync
+	fi
+	logger -t wembley-config "trial not confirmed, back to the previous settings" 2>/dev/null
+	echo "wembley-config: trial not confirmed, back to the previous settings"
+	rm -f "$TRIAL"
+	sync
+	$REBOOT
+}
+
+trial_watch() {
+	[ -e "$TRIAL" ] || return 0
+	mark=$(cat "$TRIAL")
+	(
+		sleep "$TRIAL_SECONDS"
+		# Confirmed since, or replaced by a change that waits for the next boot.
+		[ -e "$TRIAL" ] && [ "$(cat "$TRIAL")" = "$mark" ] && roll_back
+	) </dev/null >/dev/null 2>&1 &
+	return 0
+}
+
+case "${1-}" in
+show)
+	[ "$#" -eq 1 ] || usage
+	show
+	;;
+set)
+	shift
+	set_config "$@"
+	;;
+confirm)
+	[ "$#" -eq 1 ] || usage
+	confirm
+	;;
+trial-watch)
+	[ "$#" -eq 1 ] || usage
+	trial_watch
+	;;
+*) usage ;;
+esac

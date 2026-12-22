@@ -1,0 +1,25 @@
+# Safe boot: no jffs2-prep, mount -a or updater. Used by the kernel's initramfs and baked
+# into the rootfs by tools/rootfs/build-rootfs.sh. /data is mounted only by /sbin/wembley-boot,
+# which older rootfs images don't have, so they run without /data as before.
+::sysinit:/bin/mount -t proc proc /proc
+::sysinit:/bin/mount -t sysfs sysfs /sys
+::sysinit:/bin/mount -t tmpfs -o mode=1777,size=8M tmpfs /tmp
+::sysinit:/bin/mount -t tmpfs -o mode=755,size=2M tmpfs /run
+::sysinit:/bin/mount -t tmpfs -o mode=755,size=8M tmpfs /var
+::sysinit:/bin/mkdir -p /dev/pts /dev/shm /run/lock/subsys /var/run
+::sysinit:/bin/mount -t devpts -o mode=620,gid=5 devpts /dev/pts
+null::sysinit:/bin/ln -sf /proc/self/fd /dev/fd
+null::sysinit:/bin/ln -sf /proc/self/fd/0 /dev/stdin
+null::sysinit:/bin/ln -sf /proc/self/fd/1 /dev/stdout
+null::sysinit:/bin/ln -sf /proc/self/fd/2 /dev/stderr
+::sysinit:/bin/hostname -F /etc/hostname
+# NAND latch reads cost ~0.7 µs/byte of CPU; the default 128KiB bdi
+# readahead turns every exec page-in into ~90ms of solid CPU and caused
+# system-wide multi-second stalls.
+# 16KiB measured 2.1x faster on raw reads and
+# eliminated the stall under concurrent load.
+::sysinit:/bin/sh -c 'for b in /sys/class/bdi/31:*; do echo 16 > $b/read_ahead_kb; done'
+::sysinit:/etc/init.d/S40network start
+# `once`, not `sysinit`: if mounting /data hangs, the serial console still gets its login.
+::once:/bin/sh -c 'if [ -x /sbin/wembley-boot ]; then exec /sbin/wembley-boot; fi; /usr/bin/dropbearkey -t ed25519 -f /tmp/ssh-host-key && /usr/sbin/dropbear -p 22 -r /tmp/ssh-host-key'
+ttyCPM0::respawn:/sbin/getty -L ttyCPM0 0 vt100

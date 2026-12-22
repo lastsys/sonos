@@ -1,0 +1,120 @@
+SPDX-License-Identifier: GPL-2.0
+
+--- a/arch/powerpc/boot/Makefile
++++ b/arch/powerpc/boot/Makefile
+@@ -321,6 +321,7 @@
+ 
+ # Board ports in arch/powerpc/platform/82xx/Kconfig
+ image-$(CONFIG_EP8248E)			+= dtbImage.ep8248e
++image-$(CONFIG_WEMBLEY)			+= cuImage.mpc8272wembley
+ 
+ # Board ports in arch/powerpc/platform/83xx/Kconfig
+ image-$(CONFIG_MPC832x_RDB)		+= cuImage.mpc832x_rdb
+--- a/arch/powerpc/platforms/82xx/Kconfig
++++ b/arch/powerpc/platforms/82xx/Kconfig
+@@ -18,6 +18,13 @@
+ 	  This board is also resold by Freescale as the QUICCStart
+ 	  MPC8248 Evaluation System and/or the CWH-PPC-8248N-VE.
+ 
++config WEMBLEY
++	bool "Sonos ZP120 (Wembley) — MPC8272"
++	select CPM2
++	select PPC_INDIRECT_PCI if PCI
++	help
++	  Sonos ZP120 network-audio zoneplayer, MPC8272 (PowerQUICC II).
++
+ config MGCOGE
+ 	bool "Keymile MGCOGE"
+ 	select CPM2
+--- a/arch/powerpc/platforms/82xx/Makefile
++++ b/arch/powerpc/platforms/82xx/Makefile
+@@ -3,5 +3,6 @@
+ # Makefile for the PowerPC 82xx linux kernel.
+ #
+ obj-$(CONFIG_CPM2) += pq2.o
+ obj-$(CONFIG_EP8248E) += ep8248e.o
++obj-$(CONFIG_WEMBLEY) += wembley.o
+ obj-$(CONFIG_MGCOGE) += km82xx.o
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -797,6 +797,13 @@
+ 	  Documentation/dev-tools/kunit/.
+ 	  If in doubt, say "N".
+ 
++config SND_SOC_AK4626A
++	tristate "AKM AK4626A codec (Sonos ZP120)"
++	depends on I2C
++	help
++	  2ch ADC + 6ch DAC codec used on the Sonos ZP120. Write-only I2C
++	  control port; no read command exists.
++
+ config SND_SOC_CS35L32
+ 	tristate "Cirrus Logic CS35L32 CODEC"
+ 	depends on I2C
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -496,6 +496,7 @@
+ obj-$(CONFIG_SND_SOC_CROS_EC_CODEC)	+= snd-soc-cros-ec-codec.o
+ obj-$(CONFIG_SND_SOC_CS_AMP_LIB)	+= snd-soc-cs-amp-lib.o
+ obj-$(CONFIG_SND_SOC_CS_AMP_LIB_TEST)	+= snd-soc-cs-amp-lib-test.o
++obj-$(CONFIG_SND_SOC_AK4626A)	+= snd-soc-ak4626a.o
+ obj-$(CONFIG_SND_SOC_CS35L32)	+= snd-soc-cs35l32.o
+ obj-$(CONFIG_SND_SOC_CS35L33)	+= snd-soc-cs35l33.o
+ obj-$(CONFIG_SND_SOC_CS35L34)	+= snd-soc-cs35l34.o
+--- a/sound/soc/fsl/Kconfig
++++ b/sound/soc/fsl/Kconfig
+@@ -376,4 +376,19 @@
+ 
+ endif # SND_IMX_SOC
+ 
++config SND_SOC_CPM2_AUDIO_DAI
++	tristate "CPM2 SCC4 audio DAI (ZP120/Wembley)"
++	depends on PPC_82xx
++	help
++	  Freescale CPM2 SCC4 TDM audio transport for the Sonos ZP120
++	  (Wembley).  Uses SI2-TSA routed serial data to the AK4626A codec.
++
++config SND_SOC_WEMBLEY_AUDIO
++	tristate "Sonos ZP120 (Wembley) machine driver"
++	depends on PPC_82xx
++	select SND_SOC_CPM2_AUDIO_DAI
++	select SND_SOC_AK4626A
++	help
++	  ASoC machine driver for the Sonos ZP120 (Wembley).
++
+ endmenu
+--- a/sound/soc/fsl/Makefile
++++ b/sound/soc/fsl/Makefile
+@@ -60,6 +60,8 @@
+ 
+ obj-$(CONFIG_SND_SOC_IMX_PCM_FIQ) += imx-pcm-fiq.o
+ obj-$(CONFIG_SND_SOC_IMX_PCM_DMA) += imx-pcm-dma.o
++obj-$(CONFIG_SND_SOC_CPM2_AUDIO_DAI) += snd-soc-cpm2-audio-dai.o
++obj-$(CONFIG_SND_SOC_WEMBLEY_AUDIO) += snd-soc-wembley-audio.o
+ obj-$(CONFIG_SND_SOC_IMX_AUDIO_RPMSG) += imx-audio-rpmsg.o
+ obj-$(CONFIG_SND_SOC_IMX_PCM_RPMSG) += imx-pcm-rpmsg.o
+ 
+--- a/drivers/mtd/nand/raw/Kconfig
++++ b/drivers/mtd/nand/raw/Kconfig
+@@ -537,4 +537,11 @@
+ 	  load time (assuming you build diskonchip as a module) with the module
+ 	  parameter "inftl_bbt_write=1".
+ 
++config MTD_NAND_WEMBLEY
++	tristate "NAND controller for Sonos ZP120 (Wembley)"
++	depends on PPC_82xx
++	help
++	  On-board raw NAND for the Sonos ZP120.  Uses the stock's
++	  "sonos,nand-rincon" binding and GPIO ALE/CLE/CE/RB.
++
+ endif # MTD_RAW_NAND
+--- a/drivers/mtd/nand/raw/Makefile
++++ b/drivers/mtd/nand/raw/Makefile
+@@ -59,6 +59,7 @@
+ obj-$(CONFIG_MTD_NAND_RENESAS)		+= renesas-nand-controller.o
+ obj-$(CONFIG_MTD_NAND_NUVOTON_MA35)	+= nuvoton-ma35d1-nand-controller.o
+ obj-$(CONFIG_MTD_NAND_LOONGSON)		+= loongson-nand-controller.o
++obj-$(CONFIG_MTD_NAND_WEMBLEY)		+= nand-wembley.o
+ 
+ nand-objs := nand_base.o nand_legacy.o nand_bbt.o nand_timings.o nand_ids.o
+ nand-objs += nand_onfi.o

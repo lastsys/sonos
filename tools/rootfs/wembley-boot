@@ -1,0 +1,385 @@
+#!/bin/sh
+# Mount /data, apply its config, start logging, SSH, DHCP, Wi-Fi, the clock and the Snapcast
+# client. Runs once at boot, from the inittab.
+#
+# Every failure falls back to defaults, so a bad /data or config can't lock a unit out:
+# SSH always starts, with password login unless SSH_PASSWORD=off and a key is installed. /data
+# is never formatted here, and files are only created when missing, to keep NAND writes rare.
+#
+# Holding the mute button while the unit starts brings back the default password and password
+# login for that boot, for someone locked out. It takes hands on the unit.
+
+DATA=${WEMBLEY_DATA:-/data}
+RUNTIME=${WEMBLEY_RUNTIME:-/tmp}
+RUN=${WEMBLEY_RUN:-/run}
+SNAPCLIENT_RUNNER=${WEMBLEY_SNAPCLIENT_RUNNER:-/sbin/wembley-snapclient}
+UDHCPC_SCRIPT=${WEMBLEY_UDHCPC_SCRIPT:-/usr/share/udhcpc/wembley.script}
+MAC_TOOL=${WEMBLEY_MAC:-/sbin/wembley-mac}
+NETCHECK=${WEMBLEY_NETCHECK:-/sbin/wembley-netcheck}
+PASSWD=${WEMBLEY_PASSWD:-/sbin/wembley-passwd}
+PANEL_BIN=${WEMBLEY_PANEL_BIN:-/usr/bin/frontpanel-alsa}
+FRONTPANEL=${WEMBLEY_FRONTPANEL:-/sbin/wembley-frontpanel}
+SYSLOGD=${WEMBLEY_SYSLOGD:-/sbin/syslogd}
+NTPD=${WEMBLEY_NTPD:-/usr/sbin/ntpd}
+HEARTBEAT=${WEMBLEY_HEARTBEAT:-/sbin/wembley-heartbeat}
+LOGREPLAY=${WEMBLEY_LOGREPLAY:-/sbin/wembley-logreplay}
+RELEASE=${WEMBLEY_RELEASE:-/etc/wembley-release}
+CONF_LIB=${WEMBLEY_CONF_LIB:-/lib/wembley/conf.sh}
+CONFIG_TOOL=${WEMBLEY_CONFIG:-/sbin/wembley-config}
+
+# The keys and their validation, shared with wembley-config. Without it no config applies,
+# and the unit boots on defaults.
+# A missing sourced file would end the shell, hence the test.
+if [ -r "$CONF_LIB" ]; then
+	# shellcheck source=wembley-conf.sh
+	. "$CONF_LIB"
+else
+	echo "wembley-boot: $CONF_LIB missing, ignoring wembley.conf"
+	conf_check() { return 2; }
+	ssh_key_installed() { return 1; }
+fi
+
+# Set by apply_config, used once SSH is up.
+snap_url=
+snap_latency=0
+network=
+eth_dhcp=on
+wifi_ssid=
+wifi_psk=
+wifi_security=auto
+wifi_country=
+hostname_set=
+syslog_server=
+ntp_server=pool.ntp.org
+ssh_password=on
+syslog_up=
+
+# To the console, and to syslog once it runs; until then kept in a file and sent when it starts.
+log() {
+	echo "wembley-boot: $*"
+	if [ -n "$syslog_up" ]; then
+		logger -t wembley-boot "$*" 2>/dev/null
+	else
+		echo "$*" >>"$RUNTIME/wembley-boot.early"
+	fi
+}
+
+# Values are never logged: some keys hold secrets.
+apply_config() {
+	[ -r "$DATA/wembley.conf" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'' | \#*) continue ;;
+		*=*) ;;
+		*)
+			log "ignoring a line without '=' in wembley.conf"
+			continue
+			;;
+		esac
+		key=${line%%=*}
+		value=${line#*=}
+		conf_check "$key" "$value"
+		case $? in
+		0) ;;
+		1)
+			log "$(conf_invalid_message "$key" "$value")"
+			continue
+			;;
+		*)
+			log "ignoring unknown key in wembley.conf"
+			continue
+			;;
+		esac
+		# Valid by conf_check (wembley-conf.sh), which wembley-config uses too.
+		case "$key" in
+		HOSTNAME) hostname "$value" && hostname_set=1 || log "could not set HOSTNAME" ;;
+		ETH1_ADDR)
+			# Added beside the bench address, so a wrong one can't lose the unit.
+			# The name predates the bridge: it goes where the bench address is.
+			dev=eth1
+			ip link show br0 >/dev/null 2>&1 && dev=br0
+			ip addr add "$value" dev "$dev" || log "could not add ETH1_ADDR"
+			;;
+		SNAPCAST_SERVER)
+			case "$value" in
+			*:*) snap_url=tcp://$value ;;
+			*) snap_url=tcp://$value:1704 ;;
+			esac
+			;;
+		SNAPCAST_LATENCY) snap_latency=$value ;;
+		SYSLOG_SERVER)
+			case "$value" in
+			*:*) syslog_server=$value ;;
+			*) syslog_server=$value:514 ;;
+			esac
+			;;
+		NTP_SERVER) ntp_server=$value ;;
+		SSH_PASSWORD) ssh_password=$value ;;
+		NETWORK) network=$value ;;
+		ETH_DHCP) eth_dhcp=$value ;;
+		WIFI_SSID) wifi_ssid=$value ;;
+		WIFI_PSK) wifi_psk=$value ;;
+		WIFI_SECURITY) wifi_security=$value ;;
+		WIFI_COUNTRY) wifi_country=$value ;;
+		esac
+	done <"$DATA/wembley.conf"
+}
+
+# DHCP beside the static addresses (udhcpc.script never removes those). udhcpc goes to the
+# background after one quick try, then retries every 5 s, so a network without a DHCP server
+# delays the boot by about a second.
+start_dhcp() {
+	udhcpc -i "$1" -s "$UDHCPC_SCRIPT" -p "$RUN/udhcpc.$1.pid" -b -t 1 -T 1 -A 5 \
+		-x "hostname:$(hostname)" >/dev/null 2>&1 || log "DHCP did not start on $1"
+}
+
+# $1 = auto: WPA3-SAE when the access point offers it, else WPA2; wpa3: SAE only; wpa2: no SAE
+# (the fallback below). Management frame protection is required with SAE and used when
+# available otherwise. The SSID goes in as hex, the passphrase quoted (wpa_supplicant ends a
+# quoted string at its last quote, so a passphrase may contain quotes). Never TKIP as the
+# pairwise cipher. The kernel runs ath9k with nohwcrypt: the AR5416 supports management frame
+# protection only with crypto in software.
+write_wifi_conf() {
+	printf '%s\n' "sae_pwe=2"
+	[ -n "$wifi_country" ] && printf '%s\n' "country=$wifi_country"
+	printf '%s\n' "network={"
+	printf '\t%s\n' "ssid=$(printf '%s' "$wifi_ssid" | od -An -tx1 | tr -d ' \n')"
+	printf '\t%s\n' "scan_ssid=1"
+	case "$1" in
+	wpa3) printf '\t%s\n' "key_mgmt=SAE" "ieee80211w=2" ;;
+	wpa2) printf '\t%s\n' "key_mgmt=WPA-PSK-SHA256 WPA-PSK" "ieee80211w=1" ;;
+	*) printf '\t%s\n' "key_mgmt=SAE WPA-PSK-SHA256 WPA-PSK" "ieee80211w=1" ;;
+	esac
+	[ "$1" = wpa3 ] || printf '\t%s\n' "psk=\"$wifi_psk\""
+	[ "$1" = wpa2 ] || printf '\t%s\n' "sae_password=\"$wifi_psk\""
+	printf '\t%s\n' "pairwise=GCMP-256 CCMP-256 GCMP CCMP"
+	printf '%s\n' "}"
+}
+
+# wpa_supplicant's own messages may repeat a rejected value, the passphrase included, so they
+# go only to its log in /tmp (RAM, root only) and nothing of them is repeated here.
+run_wpa_supplicant() {
+	(umask 077 && write_wifi_conf "$1" >"$conf") || return 1
+	wpa_supplicant -B -i wlan0 -D nl80211 -c "$conf" -f "$RUNTIME/wpa_supplicant.log" \
+		>/dev/null 2>&1
+}
+
+# Returns non-zero when Wi-Fi couldn't be started, so the caller can fall back to the wire.
+start_wifi() {
+	if [ -z "$wifi_ssid" ] || [ -z "$wifi_psk" ]; then
+		log "Wi-Fi needs both WIFI_SSID and WIFI_PSK"
+		return 1
+	fi
+	ip link show wlan0 >/dev/null 2>&1 || {
+		log "no wlan0"
+		return 1
+	}
+	conf=$RUN/wpa_supplicant.conf
+	# cfg80211 tried to load the regulatory database before the rootfs was mounted, and doesn't
+	# retry by itself; the reload completes in the background, so set the country until it
+	# takes. The board's EEPROM domain (FCC, 0x10) still limits it to channels 1-11.
+	if [ -n "$wifi_country" ]; then
+		iw reg reload || log "could not load the regulatory database"
+		tries=0
+		until iw reg get 2>/dev/null | grep -q "^country $wifi_country:"; do
+			tries=$((tries + 1))
+			if [ "$tries" -gt 3 ]; then
+				log "WIFI_COUNTRY did not take effect"
+				break
+			fi
+			iw reg set "$wifi_country" || log "could not set WIFI_COUNTRY"
+			sleep 1
+		done
+	fi
+	# The factory MAC + 1, as stock gives its Wi-Fi, rather than the card's EEPROM address, which
+	# ath9k replaces with a random one at every boot if it's invalid. Only while wlan0 is down.
+	if mac=$("$MAC_TOOL" 1 2>/dev/null); then
+		ip link set wlan0 address "$mac" || log "could not set the Wi-Fi MAC"
+	else
+		log "no factory MAC, Wi-Fi keeps the card's"
+	fi
+	# Power saving delays received audio by up to a beacon interval.
+	iw dev wlan0 set power_save off || log "could not turn Wi-Fi power saving off"
+	ip link set wlan0 up || log "could not bring wlan0 up"
+	if ! run_wpa_supplicant "$wifi_security"; then
+		# A wpa_supplicant without SAE rejects the whole network block; in auto mode, fall
+		# back to WPA2 rather than stay off. WIFI_SECURITY=wpa3 never falls back.
+		if [ "$wifi_security" = auto ] && run_wpa_supplicant wpa2; then
+			log "wpa_supplicant rejected the WPA3 config, using WPA2 only"
+		else
+			log "wpa_supplicant did not start"
+			return 1
+		fi
+	fi
+	start_dhcp wlan0
+}
+
+start_wired_dhcp() {
+	[ "$eth_dhcp" = on ] || return 0
+	if ip link show br0 >/dev/null 2>&1; then
+		start_dhcp br0
+	else
+		start_dhcp eth1
+	fi
+}
+
+# The name a log server sees: HOSTNAME if set, else the default hostname with the end of the
+# factory MAC, so units that share the default can be told apart.
+syslog_name() {
+	if [ -n "$hostname_set" ]; then
+		hostname
+	elif mac=$("$MAC_TOOL" 0 2>/dev/null); then
+		mac=$(printf '%s' "$mac" | tr -d ':')
+		echo "$(hostname)-${mac#??????}"
+	else
+		hostname
+	fi
+}
+
+# The firmware version, for RFC 5424's origin element: the rootfs release, the kernel and its
+# build number. Only characters that are safe inside the quoted value.
+sw_version() {
+	release=$(cat "$RELEASE" 2>/dev/null)
+	printf '%s %s %s' "${release:-unknown}" "$(uname -r)" "$(uname -v | cut -d' ' -f1)" |
+		tr -cd 'A-Za-z0-9 .#+_-'
+}
+
+# Kernel and program messages to a small file in RAM (two of 64 KiB at most), and with
+# SYSLOG_SERVER, info and above to that server as RFC 5424 over UDP. -s: forward, but take no
+# messages from the network. No marks: wembley-heartbeat reports instead. The file is in
+# RFC 5424 format too, for its full timestamps: wembley-logreplay sends the part from before
+# forwarding began from it.
+start_syslog() {
+	conf=$RUN/syslog.conf
+	{
+		printf '*.*\t-%s\t;rotate=64k:1,RFC5424\n' "$RUNTIME/messages"
+		if [ -n "$syslog_server" ]; then
+			printf '*.info\t@%s\t;RFC5424,hostname=%s,sd=[origin software="wembley" swVersion="%s"]\n' \
+				"$syslog_server" "$(syslog_name)" "$(sw_version)"
+		fi
+	} >"$conf" || return 1
+	"$SYSLOGD" -s -m 0 -f "$conf" -P "$RUN/syslogd.pid" >/dev/null 2>&1 || return 1
+	syslog_up=1
+	if [ -f "$RUNTIME/wembley-boot.early" ]; then
+		logger -t wembley-boot <"$RUNTIME/wembley-boot.early" 2>/dev/null
+		rm -f "$RUNTIME/wembley-boot.early"
+	fi
+	if [ -n "$syslog_server" ]; then
+		"$LOGREPLAY" "$syslog_server" "$(syslog_name)" "$(sw_version)" ||
+			log "could not start the boot log replay"
+	fi
+}
+
+# It takes a third of a second. In the background with a limit of 3 s, so it can't hold up SSH.
+mute_held() {
+	rm -f "$RUNTIME/mute-held" "$RUNTIME/mute-checked"
+	{
+		"$PANEL_BIN" --mute-held && : >"$RUNTIME/mute-held"
+		: >"$RUNTIME/mute-checked"
+	} >/dev/null 2>&1 &
+	tries=0
+	until [ -e "$RUNTIME/mute-checked" ]; do
+		if [ "$tries" -ge 30 ]; then
+			log "the mute button check doesn't answer"
+			return 1
+		fi
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	[ -e "$RUNTIME/mute-held" ]
+}
+
+# The unit's own password and SSH_PASSWORD, before SSH starts. Sets key_only.
+key_only=
+apply_login() {
+	if mute_held; then
+		log "mute held: default password and password login for this boot"
+		return
+	fi
+	"$PASSWD" --apply || log "own password not applied, using the default one"
+	[ "$ssh_password" = off ] || return
+	if ssh_key_installed "$DATA/ssh"; then
+		key_only=1
+	else
+		log "SSH_PASSWORD=off ignored: no usable key in $DATA/ssh/authorized_keys"
+	fi
+}
+
+start_ssh_persistent() {
+	key=$DATA/etc/dropbear/dropbear_ed25519_host_key
+	[ -d "$DATA/etc/dropbear" ] || mkdir -p "$DATA/etc/dropbear" || return 1
+	# dropbearkey never overwrites, so a damaged key falls through to the temporary one.
+	[ -e "$key" ] || dropbearkey -t ed25519 -f "$key" >/dev/null 2>&1 || return 1
+	dropbearkey -y -f "$key" >/dev/null 2>&1 || return 1
+	dropbear -p 22 ${key_only:+-s} -r "$key"
+}
+
+start_ssh_temporary() {
+	rm -f "$RUNTIME/ssh-host-key"
+	dropbearkey -t ed25519 -f "$RUNTIME/ssh-host-key" >/dev/null 2>&1 &&
+		dropbear -p 22 ${key_only:+-s} -r "$RUNTIME/ssh-host-key"
+}
+
+if mount -t jffs2 -o noatime /dev/mtdblock3 "$DATA"; then
+	# /root/.ssh links here. dropbear refuses keys in a group or world writable directory.
+	[ -d "$DATA/ssh" ] || mkdir -m 700 "$DATA/ssh" || log "could not create $DATA/ssh"
+	apply_config
+	apply_login
+	if ! start_ssh_persistent; then
+		log "persistent host key unusable, using a temporary one"
+		start_ssh_temporary || log "SSH DID NOT START"
+	fi
+else
+	log "could not mount /data, continuing with defaults"
+	start_ssh_temporary || log "SSH DID NOT START"
+fi
+
+start_syslog || log "could not start syslogd"
+
+# One network at a time (NETWORK, or Wi-Fi when its keys are set): with both up, a wired
+# stream stalls. In Wi-Fi mode the wired ports keep only their static
+# addresses (169.254.1.1, ETH1_ADDR) for service access: no DHCP, no default route. If Wi-Fi
+# can't start, the wire takes over so the unit stays reachable.
+if [ -z "$network" ]; then
+	network=wired
+	[ -n "$wifi_ssid" ] && [ -n "$wifi_psk" ] && network=wifi
+fi
+if [ "$network" = wifi ]; then
+	if start_wifi; then
+		"$NETCHECK" || log "could not start the Wi-Fi check"
+	else
+		log "Wi-Fi not started, using the wired ports"
+		start_wired_dhcp
+	fi
+else
+	[ -n "$wifi_ssid$wifi_psk" ] && log "wired network: Wi-Fi stays off"
+	start_wired_dhcp
+fi
+
+# A settings trial (wembley-config set): unless it is confirmed in time, the unit goes back to
+# the settings from before it and reboots.
+if [ -e "$DATA/wembley.conf.trial" ]; then
+	log "settings trial pending: wembley-config confirm keeps the new settings"
+	"$CONFIG_TOOL" trial-watch || log "could not start the settings trial"
+fi
+
+# The clock: the unit has no battery-backed one and starts in 1970. ntpd steps it once the
+# server answers (it keeps retrying until then), then keeps it in time.
+"$NTPD" -p "$ntp_server" >/dev/null 2>&1 || log "could not start ntpd"
+
+# The Snapcast client, if a server is configured. The runner backgrounds itself.
+if [ -n "$snap_url" ]; then
+	"$SNAPCLIENT_RUNNER" "$snap_url" "$snap_latency" || log "could not start snapclient"
+fi
+
+# The buttons, and the green LED that shows the unit is up.
+"$FRONTPANEL" || log "could not start the front panel"
+
+# A status line in the log every few minutes, for a log server to watch.
+if [ -n "$syslog_up" ]; then
+	"$HEARTBEAT" || log "could not start the heartbeat"
+fi
+
+# Feeds softdog, which reboots the unit if this stops being scheduled. flash-agent
+# stops it before freezing the system.
+watchdog -t 15 /dev/watchdog || log "could not start the watchdog"

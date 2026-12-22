@@ -1,0 +1,110 @@
+#!/bin/sh
+# Set the unit's own root password, for SSH and the serial console. The root file system is
+# read-only and holds the default one, so the hash is kept on /data and put over /etc/shadow
+# at every boot.
+#
+#   wembley-passwd            asks for a new password twice (or reads one line, if stdin isn't
+#                             a terminal) and uses it at once
+#   wembley-passwd --reset    back to the default password
+#   wembley-passwd --apply    run by wembley-boot, before SSH starts
+#
+# A stored hash that isn't one is ignored, and the default password applies. Forgotten the
+# password: hold the mute button while the unit starts (see wembley-boot).
+# Exit status: 0 done, 1 refused or failed, 2 usage error.
+
+DATA=${WEMBLEY_DATA:-/data}
+RUN=${WEMBLEY_RUN:-/run}
+SHADOW=${WEMBLEY_SHADOW:-/etc/shadow}
+MOUNTS=${WEMBLEY_MOUNTS:-/proc/mounts}
+STORED=$DATA/etc/root-password
+LIVE=$RUN/wembley-shadow
+
+umask 077
+
+fail() {
+	echo "wembley-passwd: $*" >&2
+	exit 1
+}
+
+# SHA-512 crypt, as mkpasswd writes it: nothing that sed or the shadow file would misread.
+valid_hash() {
+	printf '%s\n' "$1" | grep -Eq '^\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}$'
+}
+
+mounted() {
+	grep -q " $SHADOW " "$MOUNTS" 2>/dev/null
+}
+
+apply() {
+	[ -e "$STORED" ] || return 0
+	hash=
+	IFS= read -r hash <"$STORED"
+	valid_hash "$hash" || fail "$STORED is damaged, ignoring it"
+	sed "s|^root:[^:]*:|root:$hash:|" "$SHADOW" >"$LIVE.new" && grep -qF "root:$hash:" "$LIVE.new" ||
+		fail "could not prepare the password file"
+	if mounted; then
+		# The same file, so the mount shows the new content.
+		cat "$LIVE.new" >"$LIVE" || fail "could not update the password file"
+		rm -f "$LIVE.new"
+	else
+		mv -f "$LIVE.new" "$LIVE" && mount --bind "$LIVE" "$SHADOW" ||
+			fail "could not put the password file in place"
+	fi
+}
+
+ask() {
+	if [ -t 0 ]; then
+		trap 'stty echo; echo; exit 1' INT TERM HUP
+		stty -echo
+		printf 'New password: ' >&2
+		IFS= read -r password
+		printf '\nAgain: ' >&2
+		IFS= read -r again
+		stty echo
+		trap - INT TERM HUP
+		echo >&2
+		[ "$password" = "$again" ] || fail "the two differ, nothing changed"
+	else
+		IFS= read -r password || [ -n "$password" ] || fail "no password given"
+	fi
+}
+
+set_password() {
+	password=
+	ask
+	LC_ALL=C
+	case "$password" in
+	*[!\ -~]*) fail "only printable ASCII characters, nothing changed" ;;
+	esac
+	[ "${#password}" -ge 8 ] && [ "${#password}" -le 63 ] || fail "8 to 63 characters, nothing changed"
+	# printf is built in, so the password never shows in the process list.
+	hash=$(printf '%s\n' "$password" | mkpasswd -m sha512 -P 0) && valid_hash "$hash" ||
+		fail "could not hash the password, nothing changed"
+	mkdir -p "$DATA/etc" && printf '%s\n' "$hash" >"$STORED.new" && sync &&
+		[ "$(cat "$STORED.new")" = "$hash" ] && mv -f "$STORED.new" "$STORED" || {
+		rm -f "$STORED.new"
+		fail "could not write $STORED, nothing changed"
+	}
+	sync
+	apply
+	echo "password changed"
+}
+
+reset() {
+	rm -f "$STORED" && sync || fail "could not remove $STORED"
+	if mounted; then
+		umount "$SHADOW" || fail "the default password applies from the next boot"
+	fi
+	echo "back to the default password"
+}
+
+[ "$#" -le 1 ] || set -- --usage
+case "${1-}" in
+'') set_password ;;
+--reset) reset ;;
+--apply) apply ;;
+*)
+	echo "usage: wembley-passwd [--reset]" >&2
+	exit 2
+	;;
+esac

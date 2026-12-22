@@ -1,0 +1,48 @@
+#!/bin/sh
+# Bring up both RJ45s as one bridge with STP, as stock, with the bench address on the bridge.
+# The links are fixed, so STP is the only thing that catches a cable loop: it finds one at its
+# next hello, hence the short timers. A kernel without bridge support gets
+# eth1 alone, so the unit stays reachable.
+# Both ports and the bridge carry the unit's factory MAC, as on stock (wembley-mac); without one
+# they keep the kernel's placeholder.
+ADDR=169.254.1.1/16
+MAC_TOOL=${WEMBLEY_MAC:-/sbin/wembley-mac}
+case "$1" in
+  start)
+	# Before any port comes up: fs_enet takes a new address only while down.
+	if mac=$("$MAC_TOOL" 0 2>/dev/null); then
+		for port in eth0 eth1; do
+			ip link set "$port" address "$mac" || echo "S40network: could not set $port's MAC"
+		done
+	else
+		mac=
+		echo "S40network: no factory MAC, keeping the kernel's placeholder"
+	fi
+	printf "Starting network: "
+	ip link set lo up
+	if ip link add br0 type bridge stp_state 1 forward_delay 200 hello_time 200 max_age 600 2>/dev/null; then
+		# Fixed, so the bridge's address doesn't follow its ports.
+		[ -n "$mac" ] && ip link set br0 address "$mac"
+		ip link set eth0 up && ip link set eth0 master br0
+		ip link set eth1 up && ip link set eth1 master br0
+		DEV=br0
+	else
+		DEV=eth1
+	fi
+	ip link set "$DEV" up && ip addr add "$ADDR" dev "$DEV" && echo "OK" || echo "FAIL"
+	;;
+  stop)
+	ip link del br0 2>/dev/null
+	ip addr del "$ADDR" dev eth1 2>/dev/null
+	ip link set eth0 down
+	ip link set eth1 down
+	;;
+  restart|reload)
+	"$0" stop
+	"$0" start
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

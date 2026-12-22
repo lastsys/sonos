@@ -1,0 +1,19 @@
+SPDX-License-Identifier: ISC
+
+--- a/drivers/net/wireless/ath/ath9k/ar9002_calib.c
++++ b/drivers/net/wireless/ath/ath9k/ar9002_calib.c
+@@ -717,7 +717,13 @@
+ 		 * Get the value from the previous NF cal and update
+ 		 * history buffer.
+ 		 */
+-		if (ath9k_hw_getnf(ah, chan)) {
++		/*
++		 * Wembley: on the AR5416, loading the NF while the chip runs
++		 * blocks transmission until the TX hang check resets it, a 2 s
++		 * gap every 32 s. A reset loads it too, which does no harm, so
++		 * only read it here.
++		 */
++		if (ath9k_hw_getnf(ah, chan) && !AR_SREV_5416(ah)) {
+ 			/*
+ 			 * Load the NF from history buffer of the current
+ 			 * channel.

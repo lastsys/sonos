@@ -1,0 +1,19 @@
+# Build outputs and downloads
+/out/
+/kernel/
+/toolchains/
+__pycache__/
+
+# Flash dumps never belong in this repository
+*.bin
+*.BIN
+*.img
+*.dump
+*.upd
+*.cert
+*.squashfs
+
+# Editor noise
+*~
+.*.swp
+.DS_Store

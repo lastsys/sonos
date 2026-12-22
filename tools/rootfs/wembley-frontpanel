@@ -1,0 +1,19 @@
+#!/bin/sh
+# Keep frontpanel-alsa running in the background: the volume and mute buttons, and the mute
+# button's green LED (lit while the unit is up and not muted). Started once by
+# /sbin/wembley-boot; returns at once.
+
+PANEL=${WEMBLEY_PANEL_BIN:-/usr/bin/frontpanel-alsa}
+LOG=${WEMBLEY_RUNTIME:-/tmp}/frontpanel.log
+RESTART_DELAY=${WEMBLEY_PANEL_DELAY:-10}
+
+supervise() {
+	while :; do
+		# One run's output only: /tmp is RAM.
+		"$PANEL" >"$LOG" 2>&1
+		echo "wembley-frontpanel: exited ($?), restarting" >>"$LOG"
+		sleep "$RESTART_DELAY"
+	done
+}
+
+supervise </dev/null >/dev/null 2>&1 &

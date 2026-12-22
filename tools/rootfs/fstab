@@ -1,0 +1,17 @@
+# <device>        <mount>  <type>   <options>                        <dump> <pass>
+#
+# NAND wear policy: anything written often lives in RAM.  The squashfs root is
+# read-only and /tmp /run /var are size-capped tmpfs, so logs, caches, locks,
+# spool, pid files and random seeds never reach the flash.  /data (JFFS2) is
+# reserved for information that changes RARELY: WLAN credentials,
+# hostname, SSH host keys.  Services must create those files
+# only when missing, never rewrite them on every boot.  noatime keeps even
+# reads from dirtying the partition.
+#
+devpts            /dev/pts devpts   mode=620,gid=5                   0      0
+tmpfs             /tmp     tmpfs    mode=1777,size=8M,nosuid,nodev  0      0
+tmpfs             /run     tmpfs    mode=755,size=2M,nosuid,nodev   0      0
+tmpfs             /var     tmpfs    mode=755,size=8M,nosuid,nodev   0      0
+
+# noauto: only /sbin/wembley-boot mounts this, where a failure can't stop the boot.
+/dev/mtdblock3    /data    jffs2    noatime,noauto                  0      0

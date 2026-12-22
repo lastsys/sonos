@@ -1,0 +1,209 @@
+--- a/client/player/alsa_player.cpp
++++ b/client/player/alsa_player.cpp
+@@ -48,6 +48,7 @@
+ 
+ static constexpr auto LOG_TAG = "Alsa";
+ static constexpr auto DEFAULT_MIXER = "PCM";
++static constexpr auto CLOCK_CONTROL = "Audio Clock Trim";
+ 
+ 
+ AlsaPlayer::AlsaPlayer(boost::asio::io_context& io_context, const ClientSettings::Player& settings, std::shared_ptr<Stream> stream)
+@@ -85,6 +86,8 @@
+         buffer_time_ = std::chrono::milliseconds(std::max(cpt::stoi(params["buffer_time"]), 10));
+     if (params.find("fragments") != params.end())
+         periods_ = std::max(cpt::stoi(params["fragments"]), 2);
++    if (params.find("clock_steer") != params.end())
++        initClockSteer(params["clock_steer"]);
+ 
+     LOG(INFO, LOG_TAG) << "Using " << (buffer_time_.has_value() ? "configured" : "default")
+                        << " buffer_time: " << buffer_time_.value_or(BUFFER_TIME).count() / 1000 << " ms, " << (periods_.has_value() ? "configured" : "default")
+@@ -92,6 +95,50 @@
+ }
+ 
+ 
++void AlsaPlayer::initClockSteer(const std::string& state_file)
++{
++    // One per process: a new player is created for every connection, and the learned offset should survive that.
++    static std::shared_ptr<ClockSteer> steer;
++    if (!steer)
++    {
++        snd_ctl_t* raw = nullptr;
++        if (int err = snd_ctl_open(&raw, "hw:0", 0); err < 0)
++        {
++            LOG(NOTICE, LOG_TAG) << "No clock steering, can't open the control device: " << snd_strerror(err) << "\n";
++            return;
++        }
++        std::shared_ptr<snd_ctl_t> ctl(raw, snd_ctl_close);
++
++        snd_ctl_elem_value_t* value;
++        snd_ctl_elem_value_alloca(&value);
++        snd_ctl_elem_value_set_interface(value, SND_CTL_ELEM_IFACE_CARD);
++        snd_ctl_elem_value_set_name(value, CLOCK_CONTROL);
++        if (int err = snd_ctl_elem_read(ctl.get(), value); err < 0)
++        {
++            LOG(NOTICE, LOG_TAG) << "No clock steering, no control '" << CLOCK_CONTROL << "': " << snd_strerror(err) << "\n";
++            return;
++        }
++
++        auto write = [ctl](int duty)
++        {
++            snd_ctl_elem_value_t* value;
++            snd_ctl_elem_value_alloca(&value);
++            snd_ctl_elem_value_set_interface(value, SND_CTL_ELEM_IFACE_CARD);
++            snd_ctl_elem_value_set_name(value, CLOCK_CONTROL);
++            snd_ctl_elem_value_set_integer(value, 0, duty);
++            int err = snd_ctl_elem_write(ctl.get(), value);
++            if (err < 0)
++                LOG(ERROR, LOG_TAG) << "Clock steering stopped: " << snd_strerror(err) << "\n";
++            return err >= 0;
++        };
++        steer = std::make_shared<ClockSteer>(write, static_cast<int>(snd_ctl_elem_value_get_integer(value, 0)), state_file);
++        LOG(NOTICE, LOG_TAG) << "Clock steering starts at trim " << steer->duty() << "\n";
++    }
++    steer_ = steer;
++    stream_->setClockSteer(steer_);
++}
++
++
+ void AlsaPlayer::setHardwareVolume(const Volume& volume)
+ {
+     std::lock_guard<std::recursive_mutex> lock(rec_mutex_);
+@@ -468,6 +515,9 @@
+         snd_pcm_drop(handle_);
+         snd_pcm_close(handle_);
+         handle_ = nullptr;
++        // Only now, with nothing playing: this may write flash.
++        if (steer_ && steer_->save(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()))
++            LOG(NOTICE, LOG_TAG) << "Clock trim " << steer_->learned() << " saved\n";
+     }
+ }
+ 
+--- a/client/player/alsa_player.hpp
++++ b/client/player/alsa_player.hpp
+@@ -75,6 +75,9 @@
+ 
+     void waitForEvent();
+ 
++    /// Set up steering of the audio clock, kept for the life of the process. @p state_file see ClockSteer
++    void initClockSteer(const std::string& state_file);
++
+     snd_pcm_t* handle_;
+     snd_ctl_t* ctl_;
+ 
+@@ -93,6 +96,7 @@
+ 
+     std::optional<std::chrono::microseconds> buffer_time_;
+     std::optional<uint32_t> periods_;
++    std::shared_ptr<ClockSteer> steer_;
+ };
+ 
+ } // namespace player
+--- a/client/stream.cpp
++++ b/client/stream.cpp
+@@ -42,6 +42,8 @@
+ 
+ static constexpr auto LOG_TAG = "Stream";
+ static constexpr auto kCorrectionBegin = 100us;
++/// With a steered clock: below the 2 ms that triggers a hard sync, above what steering needs to settle
++static constexpr auto kSteeredCorrectionBegin = 1000us;
+ 
+ // #define LOG_LATENCIES
+ 
+@@ -93,6 +95,15 @@
+ }
+ 
+ 
++void Stream::setClockSteer(std::shared_ptr<ClockSteer> steer)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    steer_ = std::move(steer);
++    if (steer_)
++        steer_->hold();
++}
++
++
+ void Stream::clearChunks()
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -270,6 +281,8 @@
+ 
+     std::lock_guard<std::mutex> lock(mutex_);
+     time_t now = time(nullptr);
++    const bool steered = steer_ && steer_->active();
++    const cs::usec correction_begin = steered ? kSteeredCorrectionBegin : kCorrectionBegin;
+     if (!chunk_ && !chunks_.try_pop(chunk_))
+     {
+         if (now != lastUpdate_)
+@@ -360,6 +373,8 @@
+                     {
+                         hard_sync_ = false;
+                         resetBuffers();
++                        if (steer_)
++                            steer_->hold();
+                     }
+                     return true;
+                 }
+@@ -410,7 +425,7 @@
+             // No hard sync needed
+             // Check if we need a samplerate correction (change playback speed (soft sync))
+             auto miniMedian = miniBuffer_.median();
+-            if ((cs::usec(shortMedian_) > kCorrectionBegin) && (cs::usec(miniMedian) > cs::usec(50)) && (cs::usec(age) > cs::usec(50)))
++            if ((cs::usec(shortMedian_) > correction_begin) && (cs::usec(miniMedian) > cs::usec(50)) && (cs::usec(age) > cs::usec(50)))
+             {
+                 double rate = (shortMedian_ / 100.) * 0.00005;
+                 rate = 1.0 - std::min(rate, 0.0005);
+@@ -419,7 +434,7 @@
+                 // => the real sample rate seems to be lower, we have to drop some frames
+                 setRealSampleRate(format_.rate() * rate); // 0.9999);
+             }
+-            else if ((cs::usec(shortMedian_) < -kCorrectionBegin) && (cs::usec(miniMedian) < -cs::usec(50)) && (cs::usec(age) < -cs::usec(50)))
++            else if ((cs::usec(shortMedian_) < -correction_begin) && (cs::usec(miniMedian) < -cs::usec(50)) && (cs::usec(age) < -cs::usec(50)))
+             {
+                 double rate = (-shortMedian_ / 100.) * 0.00005;
+                 rate = 1.0 + std::min(rate, 0.0005);
+@@ -439,6 +454,15 @@
+             lastUpdate_ = now;
+             median_ = buffer_.median();
+             shortMedian_ = shortBuffer_.median();
++            if (steered)
++            {
++                auto steer_time = TimeProvider::now();
++                if (shortBuffer_.full() && !hard_sync_)
++                    steer_->update(static_cast<double>(shortMedian_), std::chrono::duration<double>(steer_time - last_steer_).count());
++                last_steer_ = steer_time;
++                LOG(DEBUG, "Steer") << "error: " << shortMedian_ << " us, trim: " << steer_->duty() << ", learned: " << steer_->learned()
++                                    << ", frames corrected: " << frame_delta_ << "\n";
++            }
+             LOG(DEBUG, "Stats") << "Chunk: " << age.count() / 100 << "\t" << miniBuffer_.median() / 100 << "\t" << shortMedian_ / 100 << "\t" << median_ / 100
+                                 << "\t" << buffer_.size() << "\t" << cs::duration<cs::msec>(outputBufferDacTime) << "\t" << frame_delta_ << "\n";
+             frame_delta_ = 0;
+--- a/client/stream.hpp
++++ b/client/stream.hpp
+@@ -24,6 +24,7 @@
+ #include "common/resampler.hpp"
+ #include "common/sample_format.hpp"
+ #include "common/utils/logging.hpp"
++#include "clock_steer.hpp"
+ #include "double_buffer.hpp"
+ 
+ // 3rd party headers
+@@ -77,6 +78,9 @@
+         return format_;
+     }
+ 
++    /// Keep time by steering the audio clock; frames are dropped or repeated only for errors it can't follow
++    void setClockSteer(std::shared_ptr<ClockSteer> steer);
++
+     /// @return if chunk was avabilable within @p timeout
+     bool waitForChunk(const std::chrono::milliseconds& timeout) const;
+ 
+@@ -138,6 +142,9 @@
+ 
+     bool hard_sync_;
+ 
++    std::shared_ptr<ClockSteer> steer_;
++    chronos::time_point_clk last_steer_;
++
+     /// Log "failed to get chunk" only once per second
+     utils::logging::TimeConditional time_cond_;
+ };

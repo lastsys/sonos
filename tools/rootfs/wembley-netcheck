@@ -1,0 +1,94 @@
+#!/bin/sh
+# Recover a Wi-Fi unit that has lost the network. Started once by /sbin/wembley-boot, only when
+# the unit runs on Wi-Fi (never in wired mode or after falling back to the wire); returns at once.
+#
+# Every minute it checks that the router answers. After 5 minutes without it restarts Wi-Fi,
+# after 10 it reboots, then one more step every 30 minutes. It can't tell a fault of its own from
+# a router that is off, so it reboots only if the router has answered since boot and the unit has
+# been up for an hour. A router outage thus costs one reboot at most, and then only Wi-Fi
+# restarts. Nothing is written to /data.
+#
+# A frozen system is softdog's business (wembley-boot), and flash-agent stops this script with
+# everything else before it writes.
+
+RUN=${WEMBLEY_RUN:-/run}
+LOG=${WEMBLEY_RUNTIME:-/tmp}/netcheck.log
+UPTIME=${WEMBLEY_UPTIME:-/proc/uptime}
+INTERVAL=${WEMBLEY_NETCHECK_INTERVAL:-60}
+RESTART_AT=5
+REBOOT_AT=10
+REPEAT=30
+MIN_UPTIME=3600
+
+seconds_up() {
+	read -r up _ <"$UPTIME"
+	echo "${up%%.*}"
+}
+
+log() {
+	# /tmp is RAM: keep at most two small logs.
+	if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 16384 ]; then
+		mv -f "$LOG" "$LOG.old"
+	fi
+	echo "$(seconds_up) $*" >>"$LOG"
+	logger -t wembley-netcheck -p daemon.warning "$*" 2>/dev/null
+}
+
+# ARP as well, as a router may be set to ignore pings.
+router_answers() {
+	router=$(ip route show default dev wlan0 2>/dev/null | sed -n 's/.* via \([0-9.]*\).*/\1/p' | head -n 1)
+	[ -n "$router" ] || return 1
+	ping -c 2 -W 2 -I wlan0 "$router" >/dev/null 2>&1 ||
+		arping -q -f -c 3 -w 4 -I wlan0 "$router" >/dev/null 2>&1
+}
+
+# With the config wembley-boot wrote. Down and up also resets the radio. wpa_supplicant's
+# messages may repeat the passphrase, so they go only to its own log.
+restart_wifi() {
+	killall wpa_supplicant 2>/dev/null
+	tries=0
+	while killall -0 wpa_supplicant 2>/dev/null && [ "$tries" -lt 5 ]; do
+		tries=$((tries + 1))
+		sleep 1
+	done
+	ip link set wlan0 down
+	ip link set wlan0 up || log "could not bring wlan0 up"
+	iw dev wlan0 set power_save off
+	wpa_supplicant -B -i wlan0 -D nl80211 -c "$RUN/wpa_supplicant.conf" \
+		-f "${LOG%/*}/wpa_supplicant.log" >/dev/null 2>&1 || log "wpa_supplicant did not start"
+	# Release, then ask again: the lease may be the problem, and the default route went down
+	# with the link.
+	if read -r pid <"$RUN/udhcpc.wlan0.pid"; then
+		kill -USR2 "$pid"
+		sleep 1
+		kill -USR1 "$pid"
+	fi
+}
+
+check_forever() {
+	fails=0
+	worked=
+	while :; do
+		sleep "$INTERVAL"
+		if router_answers; then
+			[ "$fails" -gt 0 ] && log "router answers again after $fails failed checks"
+			fails=0
+			worked=1
+			continue
+		fi
+		fails=$((fails + 1))
+		[ "$fails" -eq 1 ] && log "router does not answer"
+		[ "$fails" -eq "$RESTART_AT" ] || [ "$fails" -eq "$REBOOT_AT" ] ||
+			[ $((fails % REPEAT)) -eq 0 ] || continue
+		if [ "$fails" -ge "$REBOOT_AT" ] && [ -n "$worked" ] && [ "$(seconds_up)" -ge "$MIN_UPTIME" ]; then
+			log "no router for $fails checks, rebooting"
+			echo "wembley-netcheck: no network, rebooting" >/dev/console
+			reboot
+		else
+			log "no router for $fails checks, restarting Wi-Fi"
+			restart_wifi
+		fi
+	done
+}
+
+check_forever </dev/null >/dev/null 2>&1 &

@@ -1,0 +1,40 @@
+#!/bin/sh
+# Print this unit's MAC address plus an offset, read from its factory identity: the MDP
+# container at the start of NAND block 0 (magic ce10e47d, MAC at 0x14). Offsets follow stock's
+# /usr/sbin/setmac: 0 for eth0, eth1 and br0, 1 for Wi-Fi, 2 for stock's second Wi-Fi
+# interface. Like stock, the offset carries through the last three bytes only, never into the
+# vendor prefix.
+#
+# Only reads mtd0, which the DTS makes read-only. Prints nothing and exits 1 when the container
+# or its MAC isn't valid, so the caller keeps the kernel's address.
+#
+# Usage: wembley-mac [0|1|2]    (default 0)
+
+MTD=${WEMBLEY_MTD0:-/dev/mtd0}
+
+case "${1:-0}" in
+0 | 1 | 2) offset=${1:-0} ;;
+*)
+	echo "usage: $0 [0|1|2]" >&2
+	exit 2
+	;;
+esac
+
+# The first page is enough. -v keeps od from folding repeated lines into '*'.
+set -f
+# shellcheck disable=SC2046
+set -- $(dd if="$MTD" bs=512 count=1 2>/dev/null | od -An -tx1 -v)
+[ "$#" -eq 512 ] || exit 1
+[ "$1$2$3$4" = ce10e47d ] || exit 1
+shift 20
+mac="$1$2$3$4$5$6"
+[ "${#mac}" -eq 12 ] || exit 1
+case "$mac" in
+*[!0-9a-f]* | 000000000000) exit 1 ;;
+esac
+# A group (multicast) address can't be a device's own; this also rejects erased ff bytes.
+[ $((0x$1 & 1)) -eq 0 ] || exit 1
+
+nic=$((((0x$4 << 16) | (0x$5 << 8) | 0x$6) + offset))
+printf '%s:%s:%s:%02x:%02x:%02x\n' "$1" "$2" "$3" \
+	$(((nic >> 16) & 255)) $(((nic >> 8) & 255)) $((nic & 255))

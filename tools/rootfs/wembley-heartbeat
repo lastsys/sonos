@@ -1,0 +1,70 @@
+#!/bin/sh
+# Log one status line every few minutes, so a log server can watch every unit: a missing line
+# means the unit is down or cut off, and the fields show how it is doing. Started once by
+# /sbin/wembley-boot when syslogd runs; returns at once. Reads only, writes nothing to /data.
+#
+# The line is key=value pairs. Fields that can't be read are left out. Only the Wi-Fi signal is
+# taken from the link status: never the network's name, nor anything from wpa_supplicant.
+
+INTERVAL=${WEMBLEY_HEARTBEAT_INTERVAL:-300}
+FIRST=${WEMBLEY_HEARTBEAT_FIRST:-60}
+RUNTIME=${WEMBLEY_RUNTIME:-/tmp}
+AMP=${WEMBLEY_AMP_STATE:-/sys/devices/platform/wembley-amp-live/state}
+AMP_FAULT=${WEMBLEY_AMP_FAULT:-/sys/devices/platform/wembley-amp-live/fault}
+RELEASE=${WEMBLEY_RELEASE:-/etc/wembley-release}
+MAC_TOOL=${WEMBLEY_MAC:-/sbin/wembley-mac}
+
+count() { # pattern file
+	if [ -f "$2" ]; then grep -c "$1" "$2"; else echo 0; fi
+}
+
+status() {
+	set -- $(cat /proc/uptime 2>/dev/null)
+	line="up=${1%%.*}"
+	line="$line release=$(cat "$RELEASE" 2>/dev/null || echo unknown)"
+	line="$line kernel=$(uname -v | cut -d' ' -f1)"
+	mac=$("$MAC_TOOL" 0 2>/dev/null) && line="$line mac=$mac"
+	line="$line load=$(cut -d' ' -f1 /proc/loadavg)"
+	line="$line mem_kb=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)"
+	if [ -r "$AMP" ]; then
+		# "temps cpu 38.2 cpu2 19.7 audio 41.1 trip 80 cool 65" -> cpu=38.2 cpu2=19.7 audio=41.1
+		line="$line $(sed -n 's/^temps //p' "$AMP" |
+			awk '{ for (i = 1; i < NF; i += 2) if ($i != "trip" && $i != "cool") printf "%s=%s ", $i, $(i + 1) }')"
+		line="$line amp=$(sed -n 's/^phase \([A-Z_]*\).*/\1/p' "$AMP")"
+		line="$line amp_trips=$(sed -n 's/^latched.* trips \([0-9]*\).*/\1/p' "$AMP")"
+	fi
+	# 1 while the amp can't play (a fault, or inputs not yet verified), as the red LED shows.
+	if [ -r "$AMP_FAULT" ]; then
+		line="$line amp_fault=$(cat "$AMP_FAULT")"
+	fi
+	stream=$(head -n 1 /proc/asound/card0/pcm0p/sub0/status 2>/dev/null)
+	case "$stream" in
+	*RUNNING*) line="$line stream=playing" ;;
+	*) line="$line stream=stopped" ;;
+	esac
+	trim=$(amixer cget "iface=CARD,name=Audio Clock Trim" 2>/dev/null | sed -n 's/.*: values=//p')
+	[ -n "$trim" ] && line="$line trim=$trim"
+	vol=$(amixer sget Speaker 2>/dev/null | sed -n 's/.*Front Left.*\[\(-*[0-9.]*dB\)\].*/\1/p')
+	[ -n "$vol" ] && line="$line volume=$vol"
+	if ip link show wlan0 2>/dev/null | grep -q 'state UP'; then
+		signal=$(iw dev wlan0 link 2>/dev/null | sed -n 's/^[[:space:]]*signal: \(-*[0-9]*\) dBm.*/\1/p')
+		line="$line wifi_dbm=${signal:-none}"
+	fi
+	line="$line xruns=$(count XRUN "$RUNTIME/snapclient.log")"
+	line="$line connects=$(count 'Connected to' "$RUNTIME/snapclient.log")"
+	line="$line netcheck=$(count . "$RUNTIME/netcheck.log")"
+	echo "$line" | tr -s ' '
+}
+
+loop() {
+	sleep "$FIRST"
+	while :; do
+		status | logger -t wembley-heartbeat -p daemon.info
+		sleep "$INTERVAL"
+	done
+}
+
+case "${1:-}" in
+--once) status ;;
+*) loop </dev/null >/dev/null 2>&1 & ;;
+esac

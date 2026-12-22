@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Sonos ZP120 (Wembley) — Freescale MPC8272 (PowerQUICC II)
+ *
+ * Copyright 2026 Stefan Larsson
+ *
+ * Based on mgcoge.dts and ep8248e.dts:
+ * Copyright 2008 DENX Software Engineering GmbH, Heiko Schocher <hs@denx.de>
+ * Copyright 2007 Freescale Semiconductor Inc.
+ *
+ * Boot: stock 2004 NOR U-Boot (no FDT support) → cuboot-pq2 zImage
+ * (cuImage.mpc8272wembley) at 0x00400000, r3 = bd_t. In a
+ * direct boot the wrapper's fixups never run, so memory size and clocks are
+ * set here; user space sets the MAC addresses.
+ *
+ * Interrupt numbers are CPM2 PIC SIVEC vectors (cpm2_pic xlate takes
+ * the vector directly): SMC2=5, I2C=1, SCC4=43 (per mgcoge.dts, same
+ * CPM2 family; matches stock 2.4 SIU_INT_SMC2=5 evidence).
+ *
+ * Marked TODO(verify) items have not been measured on the board.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	model = "Sonos ZP120 (Wembley)";
+	compatible = "sonos,wembley", "fsl,pq2-soc";
+
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	aliases {
+		ethernet0 = &enet0;
+		ethernet1 = &enet1;
+		serial0 = &smc2;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		PowerPC,8272@0 {
+			device_type = "cpu";
+			reg = <0>;
+			d-cache-line-size = <32>;
+			i-cache-line-size = <32>;
+			d-cache-size = <16384>;
+			i-cache-size = <16384>;
+			/* Direct boot: the cuboot wrapper's dt_fixup_cpu_clocks()
+			 * never runs, so real values are baked in here.
+			 * Clock tree: VCO 600 MHz → core 300 (÷2), CPM 200 (÷3),
+			 * 60x bus 100 (÷6), BRG 25 (CPM ÷8, matches baud math).
+			 * TB = bus/4 = 25 MHz (mainline cuboot-pq2 convention:
+			 * dt_fixup_cpu_clocks(intfreq, bi_busfreq/4, bi_busfreq)).
+			 * Validate against wall clock: if kernel timestamps run
+			 * 2x fast/slow, halve/double this constant. */
+			timebase-frequency = <25000000>;
+			clock-frequency = <300000000>; /* cpu_clk from boot log */
+			bus-frequency = <100000000>;
+		};
+	};
+
+	memory {
+		device_type = "memory";
+		/* 32 MB SDRAM (2x ISSI IS42S16800D-7TL, 60x bus) */
+		reg = <0 0x02000000>;
+	};
+
+	chosen {
+		stdout-path = &smc2;
+		/*
+		 * Console = SMC2 (PA8/PA9, the 4-pin header).
+		 * 38400 8N1 EVERYWHERE (U-Boot env baudrate + our kernel):
+		 * -0.76% BRG divisor error (25 MHz / (16x38400) = 40.69 →
+		 * div 41 = 38110 baud) — one terminal for the whole boot.
+		 * (115200 was rejected: -3.1% divisor error, borderline.)
+		 */
+		/* loglevel=1: a console line costs 260 µs per character with interrupts
+		 * off, so a long one outlasts the 60 ms audio ring. Everything still reaches
+		 * dmesg, and panics still print, as they raise the level themselves. */
+		bootargs = "console=ttyCPM0,38400 root=/dev/mtdblock4 rootfstype=squashfs loglevel=1 ath9k.nohwcrypt=1";
+	};
+
+	soc@f0000000 { /* IMMR */
+		compatible = "fsl,mpc8272-immr", "fsl,pq2-soc", "simple-bus";
+		/* get_immrbase() finds the IMM R via of_find_node_by_type("soc")
+		 * — WITHOUT device_type="soc" it returns -1 and cpm2_immr maps
+		 * the top of the NOR instead (reads there were ROM bytes; the
+		 * CPCR write path was a silent no-op through a ROM window!).
+		 * mgcoge.dts carries the same line ("Temporary until code
+		 * stops depending on it"). */
+		device_type = "soc";
+		/* Window must cover the CPM2 regs: SMC2 @0x11a90,
+		 * SCC4 @0x11a60, PIO banks @0x10d00-0x10d73. mgcoge uses
+		 * 0x53000 for the same CPM2 layout (was 0x10000 = too small,
+		 * every CPM2 child node failed to translate). */
+		reg = <0xf0000000 0x53000>;
+		ranges = <0 0xf0000000 0x53000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		interrupt-parent = <&cpm_pic>;
+		/* #interrupt-cells must NOT be here: of_irq_find_parent() stops
+		 * at the FIRST ancestor carrying #interrupt-cells, so declaring
+		 * it on soc makes soc itself the "interrupt controller" for every
+		 * child — that was the "irq: no irq domain found for soc@f0000000"
+		 * that killed every CPM driver probe. It belongs on cpm_pic only
+		 * (mgcoge.dts agrees). */
+
+		/* CPM2 PIC (SIU interrupt controller on-chip) */
+		cpm_pic: interrupt-controller@10c00 {
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			reg = <0x10c00 0x80>;
+			compatible = "fsl,mpc8272-pic", "fsl,cpm2-pic";
+		};
+
+		cpm@119c0 {
+			#address-cells = <1>;
+			#size-cells = <1>;
+			compatible = "fsl,mpc8272-cpm", "fsl,cpm2", "simple-bus";
+			ranges;
+			reg = <0x119c0 0x30>;
+			/* CPM clock from the stock boot log (was filled by wrapper) */
+			clock-frequency = <200000000>;
+
+			muram@0 {
+				#address-cells = <1>;
+				#size-cells = <1>;
+				ranges = <0 0 0x10000>;
+
+				data@0 {
+					compatible = "fsl,cpm-muram-data";
+					reg = <0x0 0x2000 0x9800 0x800>;
+				};
+			};
+
+			brg@119f0 {
+				compatible = "fsl,mpc8272-brg",
+				             "fsl,cpm2-brg", "fsl,cpm-brg";
+				reg = <0x119f0 0x10 0x115f0 0x10>;
+				/* BRG clock = 25 MHz (from the stock boot log;
+				 * was filled by the cuboot wrapper from bd.bi_brgfreq) */
+				clock-frequency = <25000000>;
+			};
+
+			/* SMC2: console (PA8/PA9), cpm-command per mgcoge.dts */
+			smc2: serial@11a90 {
+				device_type = "serial";
+				compatible = "fsl,mpc8272-smc-uart",
+				             "fsl,cpm2-smc-uart";
+				/* SMC2 regs @0x11a90 (was 0x11a80 — off by 0x10:
+				 * stock U-Boot stub writes 0x11a90, mgcoge
+				 * agrees) and DPRAM param 0x88fc (was 0x87fc =
+				 * SMC1's block!). Both were console-killers. */
+				reg = <0x11a90 0x20 0x88fc 0x2>;
+				interrupts = <5 8>;	/* SIU_INT_SMC2 */
+				fsl,cpm-brg = <2>;	/* BRG2 (stock) */
+				fsl,cpm-command = <0x21200000>;
+				current-speed = <38400>;	/* console baud (was 0: wrapper never filled it) */
+			};
+
+			/* FCC1: eth0, the RJ45 the loader doesn't use */
+			enet0: ethernet@11300 {
+				device_type = "network";
+				compatible = "fsl,mpc8272-fcc-enet",
+				             "fsl,cpm2-fcc-enet";
+				reg = <0x11300 0x20 0x8400 0x100 0x11390 1>;
+				/* A placeholder, the same on every unit: /sbin/wembley-mac gives
+				 * both ports the unit's own factory MAC from the MDP container in
+				 * NAND block 0 before they come up, as stock's setmac does. Locally
+				 * administered, so it can't clash with a real Sonos address. */
+				local-mac-address = [ 02 0e 58 00 00 00 ];
+				/* Frames don't cross between FCC1 and FCC2, so this looks like one
+				 * PHY per RJ45, not a shared switch, TODO(verify). No MDIO answers
+				 * (six candidate pairs scanned silent), so this is a fixed MII and
+				 * link state is not reported. PA10-13 and PD30 are the LEDs and the
+				 * codec's PDN. */
+				fixed-link = <0 1 100 0 0>;
+				interrupts = <32 8>;
+				linux,network-index = <0>;
+				fsl,cpm-command = <0x12000300>;
+			};
+
+			/* FCC2: eth1, the RJ45 the loader uses for TFTP */
+			enet1: ethernet@11320 {
+				device_type = "network";
+				compatible = "fsl,mpc8272-fcc-enet",
+				             "fsl,cpm2-fcc-enet";
+				reg = <0x11320 0x20 0x8500 0x100 0x113b0 1>;
+				local-mac-address = [ 02 0e 58 00 00 00 ];	/* placeholder, see enet0 */
+				/* FCC2 = the loader-proven port: CMXFCR routes its
+				 * clocks (CLK13/14), GFMR2 = MODE_ENET, Port B fully
+				 * muxed. Fixed MII, no PHY management. */
+				fixed-link = <0 1 100 0 0>;
+				interrupts = <33 8>;
+				linux,network-index = <1>;
+				fsl,cpm-command = <0x16200300>;
+			};
+
+			/* Stock submodel 3 uses CPM I2C on PD14/PD15.
+			 * Keep the bus available for bounded diagnostic transfers.
+			 * The codec is an AKM AK4626AVQ at 7-bit 0x10 (AKM
+			 * addresses are 00100 CAD1 CAD0 = 0x10..0x13). Do not bind
+			 * the Play:5 CS44800 driver to it. */
+			i2c@11860 {
+				compatible = "fsl,mpc8272-i2c",
+				             "fsl,cpm2-i2c";
+				reg = <0x11860 0x20 0x8afc 0x2>;
+				interrupts = <1 8>;
+				fsl,cpm-command = <0x29600000>;
+				/* Experimental stock-like timing, implemented by the
+				 * local i2c-cpm-diagnostics.patch, not a generic binding. */
+				clock-frequency = <48828>;
+				sonos,stock-i2c-timing;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "okay";
+
+				/* AKM AK4626A: 2ch ADC + 6ch DAC. Write-only I2C at
+				 * 00100 CAD1 CAD0 = 0x10 (CAD=00). PDN is on PA11;
+				 * declare it active-high so the driver's 0/1 map to
+				 * the physical pin (0 = power-down/reset).
+				 * The amplifier is separate: see wembley-amp-shim.c. */
+				ak4626a: audio-codec@10 {
+					compatible = "asahi-kasei,ak4626a";
+					reg = <0x10>;
+					pdn-gpios = <&cpm_pio_a 11 GPIO_ACTIVE_HIGH>;
+					#sound-dai-cells = <0>;
+				};
+			};
+
+			/* Port A GPIO bank (CPM2): codec reset/clock pins.
+			 * Line number = port pin index (cpm2_gpiochip_add32). */
+			cpm_pio_a: gpio-controller@10d00 {
+				#gpio-cells = <2>;
+				compatible = "fsl,cpm2-pario-bank";
+				reg = <0x10d00 0x14>;
+				gpio-controller;
+			};
+
+			/* Port C GPIO bank: NAND nCE (PC28) / R-nB (PC29). */
+			cpm_pio_c: gpio-controller@10d40 {
+				#gpio-cells = <2>;
+				compatible = "fsl,cpm2-pario-bank";
+				reg = <0x10d40 0x14>;
+				gpio-controller;
+			};
+
+			/* Port D GPIO bank; PD14/PD15 are assigned to CPM I2C. */
+			cpm_pio_d: gpio-controller@10d60 {
+				#gpio-cells = <2>;
+				compatible = "fsl,cpm2-pario-bank";
+				reg = <0x10d60 0x14>;
+				gpio-controller;
+			};
+
+			/* SCC4 audio DAI. The driver wants ONE named resource "immr"
+			 * (IMMR window base; it derives SCC4/pram/SI2 offsets itself).
+			 * The missing reg-names was the "invalid resource (null)"
+			 * probe failure. */
+			audio_dai: scc4-audio@0 {
+				/* Probes and registers, so the card and its mixer exist.
+				 * PCM needs CONFIG_SND_SOC_WEMBLEY_PCM, which normal builds
+				 * have; without it, open returns EOPNOTSUPP. */
+				status = "okay";
+				compatible = "fsl,cpm2-audio";
+				reg = <0 0x53000>;
+				reg-names = "immr";
+				interrupts = <43 8>;	/* SIU_INT_SCC4 */
+				/* No amplifier GPIO properties here: the driver refuses them.
+				 * The pins are fixed in wembley-amp-shim.c. */
+			};
+		};
+	};
+
+	localbus@f0010000 {
+		compatible = "fsl,mpc8272-localbus", "fsl,pq2-localbus",
+		             "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <1>;
+		reg = <0xf0010000 0x40>;
+		/* CS0: 0xFF800000-0xFFFFFFFF boot window (NOR at its top).
+		 * 0xF8000000 = the 8-bit NAND data latch (nand_rincon.c). It is on the
+		 * board's chip select 2; the 1 here only labels the range.
+		 * Without an entry for it, of_translate_address fails and the nand
+		 * driver gets no MEM resource ("invalid resource (null)"). */
+		ranges = <0 0 0xff800000 0x800000
+		          1 0 0xf8000000 0x1000000>;
+
+		/*
+		 * The boot NOR (EN29LV010, CS0 top = 0xFFF00000) is deliberately
+		 * NOT declared as cfi-flash: it would register mtd0 and shift the
+		 * NAND partitions off /dev/mtdblock4 (our root=). Re-add later
+		 * only together with a re-numbered root= or "nand first" rule.
+		 */
+
+		/*
+		 * ST NAND256W3A2BN6 (32 MiB, data window @0xF8000000 per
+		 * GPL nand_rincon.c). Fixed partitions = the SAME layout as
+		 * the .upd record-10 ptable (tools/manager/core/upd.cpp) —
+		 * CRITICAL: the loader/DIAGS region is READ-ONLY here:
+		 * it holds the stock loader container (ce10e47d + ca989b4a
+		 * signature rows) that _recoverme still reads years later.
+		 * Localbus child => 2-cell address / 1-cell size.
+		 */
+		nand@1,0 {
+			compatible = "sonos,nand-rincon";
+			reg = <1 0 0x1000000>;
+			nand-ecc-mode = "soft";
+			/* 512+16 small-page, software Hamming ECC */
+			/*
+			 * Control lines. ALE/CLE = Port A 23/22 and nCE/R-nB =
+			 * Port C 28/29 per the stock GPL nand_rincon.c and the
+			 * stock U-Boot NAND driver (PDAT bit22=command/CLE,
+			 * bit23=address/ALE). PC28 is active-low nCE in stock U-Boot's
+			 * reset and page-read paths, which also poll PC29 as R/nB.
+			 */
+			ale-gpios = <&cpm_pio_a 23 GPIO_ACTIVE_HIGH>;
+			cle-gpios = <&cpm_pio_a 22 GPIO_ACTIVE_HIGH>;
+			nce-gpios = <&cpm_pio_c 28 GPIO_ACTIVE_LOW>;
+			rb-gpios  = <&cpm_pio_c 29 GPIO_ACTIVE_HIGH>;
+
+			/*
+			 * Partitions from the ptable in NAND, where the loader reads the slots past
+			 * bad blocks, plus mtd4 "rootfs-slot", the rootfs slot without its bad
+			 * blocks (root=/dev/mtdblock4). The partitions below are the fallback, for
+			 * a unit whose ptable can't be read (nand-wembley.c).
+			 */
+			wembley,ptable-partitions;
+
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <2>;
+				#size-cells = <1>;
+
+				loader@0 {
+					label = "loader-diags";      /* stock container, per-unit identity */
+					reg = <0 0x0 0x40000>;       /* blocks 0-15   */
+					read-only;
+				};
+				/* Single kernel slot: the stock boot scan only ever
+				 * fills slot 0 (A/B needs a 0x40 slot-delimiter entry,
+				 * which we deliberately do not have), so the old
+				 * kernel-a/kernel-b pair wasted 6.25 MiB.
+				 * Layout v3: 4.75 MiB kernel slot, then the
+				 * rootfs slot (320-991) and 32 spare blocks, which the
+				 * rootfs partition includes; ~16 MiB JFFS2 data. */
+				kernel@40000 {
+					label = "kernel";
+					reg = <0 0x40000 0x4c0000>;  /* blocks 16-319,  4.75 MiB */
+				};
+				rootfs@500000 {
+					label = "rootfs";
+					reg = <0 0x500000 0xb00000>; /* blocks 320-1023, 11 MiB */
+				};
+				data@1000000 {
+					label = "data";
+					reg = <0 0x1000000 0xffc000>; /* blocks 1024-2046, 15.98 MiB JFFS2 */
+				};
+				/* block 2047 = spare/BBT (unassigned) */
+			};
+		};
+	};
+
+
+	/*
+	 * PCI host bridge (mini-PCI WLAN slot).
+	 *
+	 * At the ROOT, not under soc: the ranges' parent addresses
+	 * (0x80000000 / 0xa0000000 / 0xf6000000) are 60x physical
+	 * addresses seen through the outbound ATU, and must translate
+	 * identity.  Under soc they go through the IMMR-only
+	 * ranges (=<0 0xf0000000 0x53000>), of_translate_address()
+	 * fails and the kernel ends up with zero windows (an empty
+	 * "ranges:" line in the boot log).
+	 *
+	 * reg[] layout is the PQ2 PCI binding (and what cuboot-pq2's
+	 * fixup_pci() expects):
+	 *   [0] PCI controller, config addr/data at +0x100/+0x104
+	 *       (RM 9.11.2.26; 0x10c so the 4-byte CFG_DATA is covered)
+	 *   [1] PCIBR0/PCIBR1   (60x->PCI window base registers, SIU)
+	 *   [2] PCIMSK0/PCIMSK1 (their address masks)
+	 *
+	 * The WLAN card's INTA# is wired straight to the MPC8272 IRQ1
+	 * pin: the stock 2.4 kernel's pci_map_irq() returns 19
+	 * (SIU_INT_IRQ1) for the mini-PCI slot, and there is no board
+	 * PCI-PIC CPLD in that path.
+	 */
+	pci@f0010800 {
+		device_type = "pci";
+		compatible = "fsl,mpc8272-pci", "fsl,pq2-pci";
+		reg = <0xf0010800 0x10c 0xf00101ac 0x8 0xf00101c4 0x8>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		clock-frequency = <33333333>;
+		/* Any device, INTA# only; the mini-PCI slot's IDSEL is
+		 * not pinned down yet (the stock map keys on the slot). */
+		interrupt-map-mask = <0x0 0x0 0x0 0x7>;
+		interrupt-map = <0x0 0x0 0x0 0x1 &cpm_pic 19 8>;
+		ranges = <
+			0x42000000 0x0 0x80000000 0x80000000 0x0 0x20000000
+			0x02000000 0x0 0xa0000000 0xa0000000 0x0 0x20000000
+			0x01000000 0x0 0x00000000 0xf6000000 0x0 0x02000000
+		>;
+	};
+
+	sound {
+		status = "okay";
+		compatible = "sonos,wembley-audio";
+		audio-dai = <&audio_dai>;
+		audio-codec = <&ak4626a>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-white {
+			label = "wembley:white:status";
+			gpios = <&cpm_pio_d 30 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-mute-green {
+			label = "wembley:green:mute";
+			gpios = <&cpm_pio_a 10 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-amber {
+			label = "wembley:amber:status";
+			gpios = <&cpm_pio_a 13 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-red {
+			label = "wembley:red:status";
+			gpios = <&cpm_pio_a 12 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	/* Button mapping observed through repeated held/released PDATA
+	 * samples on the connected panel. Each input is active-low. */
+	gpio-keys-polled {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+		autorepeat;
+
+		button-volup {
+			label = "Volume Up";
+			/* linux,code = KEY_VOLUMEUP (no dt-bindings include
+			 * in this DTS — numeric codes with comments). */
+			linux,code = <115>;
+			gpios = <&cpm_pio_c 12 GPIO_ACTIVE_LOW>;
+		};
+		button-voldn {
+			label = "Volume Down";
+			linux,code = <114>;	/* KEY_VOLUMEDOWN */
+			gpios = <&cpm_pio_c 7 GPIO_ACTIVE_LOW>;
+		};
+		button-mute {
+			label = "Mute";
+			linux,code = <113>;	/* KEY_MUTE */
+			gpios = <&cpm_pio_c 15 GPIO_ACTIVE_LOW>;
+		};
+	};
+};

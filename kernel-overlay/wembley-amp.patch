@@ -1,0 +1,56 @@
+SPDX-License-Identifier: GPL-2.0
+
+--- a/sound/soc/fsl/Kconfig
++++ b/sound/soc/fsl/Kconfig
+@@ -3,6 +3,41 @@
+ 
+ comment "Common SoC Audio options for Freescale CPUs:"
+ 
++config SND_SOC_WEMBLEY_AMP
++	bool "Sonos ZP120 (Wembley) amplifier executor"
++	depends on PPC_82xx && SND_SOC_CPM2_AUDIO_DAI=y
++	help
++	  Runs the amplifier lifecycle executor (tools/audio/amp_exec.c) on
++	  kernel primitives, with sysfs control and state. Without
++	  SND_SOC_WEMBLEY_AMP_LIVE it acts on simulated pins (dry run) and
++	  requests no GPIO.
++
++config SND_SOC_WEMBLEY_AMP_LIVE
++	bool "Drive the real amplifier pins"
++	depends on SND_SOC_WEMBLEY_AMP && GPIOLIB
++	help
++	  Uses the real pins as stock does on model 16 submodel 3 (PC20,
++	  PC26, PC25, PC21; inputs PC11, PA25, PC9, PC10), taken over only
++	  at stock's idle levels.
++
++config SND_SOC_WEMBLEY_PCM
++	bool "Allow PCM playback"
++	depends on SND_SOC_WEMBLEY_AMP_LIVE
++	help
++	  Lifts the CPM2 audio DAI's open and START guards. The amplifier
++	  follows the stream: powered and unmuted when a stream is prepared,
++	  muted when it is freed and powered off after the idle time.
++
++config SND_SOC_WEMBLEY_PCM_TEST
++	bool "Bench extras (RAM-only test kernels)"
++	depends on SND_SOC_WEMBLEY_PCM
++	help
++	  A -12 dB volume cap, the scc4_slot_start parameter,
++	  and an arming gate: the amplifier stays off, for users and streams,
++	  until "arm live" is written to its sysfs cmd. Never in a flashed
++	  kernel: build it only through WEMBLEY_EXTRA_CONFIG in a separate
++	  tree.
++
+ config SND_SOC_FSL_ASRC
+ 	tristate "Asynchronous Sample Rate Converter (ASRC) module support"
+ 	depends on HAS_DMA
+--- a/sound/soc/fsl/Makefile
++++ b/sound/soc/fsl/Makefile
+@@ -81,3 +81,7 @@
+ obj-$(CONFIG_SND_SOC_IMX_HDMI) += snd-soc-imx-hdmi.o
+ obj-$(CONFIG_SND_SOC_IMX_RPMSG) += snd-soc-imx-rpmsg.o
+ obj-$(CONFIG_SND_SOC_IMX_CARD) += snd-soc-imx-card.o
++
++# Sonos ZP120 (Wembley) amp executor; amp_*.c come from tools/audio.
++snd-soc-wembley-amp-y := wembley-amp-shim.o amp_exec.o amp_state.o
++obj-$(CONFIG_SND_SOC_WEMBLEY_AMP) += snd-soc-wembley-amp.o

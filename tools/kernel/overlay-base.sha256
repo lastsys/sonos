@@ -1,0 +1,19 @@
+# sha256 of the upstream linux-6.18.68 files that kernel-overlay/ replaces whole.
+# build-kernel.sh refuses a tree whose original differs: merge the upstream change
+# into the overlay copy, then update the hash here.
+51b2a7e2fff9063404e693d3b959de3cde3e6391d6ab9ae75c6f306a112101dc  arch/powerpc/boot/crt0.S
+50828651b8f81e83c7f76ecb314c56b9ae4bae1acea4a277551570315b923876  arch/powerpc/boot/cuboot-pq2.c
+270858585b05dcfa22e9ba6f4219163a6f369b64bd0e5df7c5dd0e9addf98c4f  arch/powerpc/boot/decompress.c
+cff509107a6952ee677278d15ee2b77e759f44445e1f11fa28067190a7457a8f  arch/powerpc/boot/main.c
+f698076503ab3ecaffe0715d926a0658706d10eb76a988853227eba8c287d086  arch/powerpc/boot/wrapper
+1237295b2c2286e18279d538306c479a000e7519dcefaefd89ad844d6523b774  arch/powerpc/kernel/setup_32.c
+e527b5bb192d8ee9d9e537920b354214d48c5e3a411708a578f3321f7e770340  arch/powerpc/kernel/setup-common.c
+29eeefb9aa35c59d8ed9330237be93c0acf923b0ef1bedf0e9bfb46236cedf22  arch/powerpc/kernel/udbg.c
+9632f91312ecd82da21bec291ecf9f2a02aaba550ed78cefbe78f489dd3db704  arch/powerpc/platforms/82xx/pq2.c
+9a50b0f7cd89ed685c5ba52c5c17fd5adafdf83b7f8d7a2723eb580ef21f2a08  arch/powerpc/sysdev/cpm2.c
+e07b7248d79c02079ab096a45f6a9442f0ea46b1ca5efea5f5936de5ad5d7e83  arch/powerpc/sysdev/cpm2_pic.c
+6ad5c2da389c514c4268d750c492e2f954d34be66ca192ce468d2fa713b5f575  arch/powerpc/sysdev/cpm_common.c
+314abc0c2de035dcfb0d71c2adcc64a3a5f5ce41886f788d3b240e4b73f7b9dd  drivers/net/ethernet/freescale/fs_enet/fs_enet.h
+211f2421a170bd72a7f16096c659690881a2590b71862a99292aad29034f2ddf  drivers/net/ethernet/freescale/fs_enet/fs_enet-main.c
+83939f30505472151ed9be5969d4170cc2c08593a68f642caf2fdcc2579ef758  drivers/net/ethernet/freescale/fs_enet/mac-fcc.c
+67f384f90a8950eb6f7389e7d59618e27002a5d999601609042d9068f677e6a8  drivers/tty/serial/cpm_uart.c

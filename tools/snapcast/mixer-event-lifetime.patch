@@ -1,0 +1,27 @@
+--- a/client/player/alsa_player.cpp
++++ b/client/player/alsa_player.cpp
+@@ -273,9 +273,9 @@
+                 // As workaround we defer getting the volume by 20ms.
+                 timer_.cancel();
+                 timer_.expires_after(20ms);
+-                timer_.async_wait([this](const boost::system::error_code& ec)
++                timer_.async_wait([this, alive = std::weak_ptr<void>(alive_)](const boost::system::error_code& ec)
+                 {
+-                    if (!ec)
++                    if (!ec && !alive.expired())
+                     {
+                         if (getHardwareVolume(volume_))
+                         {
+--- a/client/player/alsa_player.hpp
++++ b/client/player/alsa_player.hpp
+@@ -97,6 +97,10 @@
+     std::optional<std::chrono::microseconds> buffer_time_;
+     std::optional<uint32_t> periods_;
+     std::shared_ptr<ClockSteer> steer_;
++
++    /// Expires with the player. Once timer_ has expired, its queued handler can't be cancelled and runs even
++    /// if the player is gone by then (Controller::reconnect), so it checks this before touching the player.
++    std::shared_ptr<void> alive_ = std::make_shared<int>(0);
+ };
+ 
+ } // namespace player
