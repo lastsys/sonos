@@ -13,6 +13,11 @@
 #     Serves out/wembley-single.upd, which the stock loader WRITES TO NAND on
 #     a power cycle. Its kernel must embed the safe initramfs. device-mac
 #     (e.g. 000e58abcdef) also stages <mac>.cert.
+#   sudo tools/bench/serve-tftp.sh --unlock-stock <RAM-image> [-i <iface>]
+#     Stock U-Boot only: run _recoverme first. A three-packet TFTP exchange enables
+#     the locked console commands and the recovery cert bypass in RAM, with no
+#     NOR/NAND write. Then the normal RAM-only server starts:
+#     tftpboot 400000 cuimage-test.bin; go 400000.
 #
 #     -i <iface>   the Ethernet port the unit is on. Only a USB adapter with the asix driver
 #                  is found without it. A port with a default route is refused: the script
@@ -44,7 +49,7 @@ usage() { sed -n '2,20p' "$0" ; }
 
 set_mode() {
     if [ -n "$MODE" ]; then
-        echo "ERROR: choose one of --ram-only and --flash" >&2 ; exit 2
+        echo "ERROR: choose one of --ram-only, --unlock-stock and --flash" >&2 ; exit 2
     fi
     MODE="$1"
 }
@@ -59,6 +64,9 @@ while [ $# -gt 0 ]; do
         --ram-only)
             [ "$#" -ge 2 ] || { echo "--ram-only requires an image path" >&2; exit 2; }
             set_mode ram ; RAM_IMAGE="$2" ; shift 2 ;;
+        --unlock-stock)
+            [ "$#" -ge 2 ] || { echo "--unlock-stock requires an image path" >&2; exit 2; }
+            set_mode unlock ; RAM_IMAGE="$2" ; shift 2 ;;
         --flash) set_mode flash ; shift ;;
         -h|--help) usage ; exit 0 ;;
         -*) echo "unknown option: $1" >&2 ; exit 2 ;;
@@ -92,7 +100,7 @@ check_image() {
     return "$rc"
 }
 
-if [ "$MODE" = ram ]; then
+if [ "$MODE" = ram ] || [ "$MODE" = unlock ]; then
     [ -z "$MAC" ] || { echo "ERROR: no certificate/MAC in RAM-only mode" >&2; exit 2; }
     [ -f "$RAM_IMAGE" ] && [ -r "$RAM_IMAGE" ] || {
         echo "ERROR: RAM image not readable: $RAM_IMAGE" >&2; exit 1;
@@ -215,8 +223,9 @@ stage() {
 }
 
 if [ "$DRY" = 1 ]; then
-    if [ "$MODE" = ram ]; then
+    if [ "$MODE" = ram ] || [ "$MODE" = unlock ]; then
         echo "  [dry-run] would serve $RAM_IMAGE as cuimage-test.bin"
+        [ "$MODE" != unlock ] || echo "  [dry-run] would first unlock the stock dispatcher in RAM"
     else
         echo "  [dry-run] would serve $UPD as sonos-1-16-3-0.9.upd and sonos-0.9.upd"
         if [ -n "$MAC" ]; then echo "  [dry-run] would stage $MAC.cert"; fi
@@ -235,7 +244,7 @@ TFTPDIR="$WORKDIR/root"
 mkdir -m 755 "$TFTPDIR" || exit 1
 echo "TFTP root: $TFTPDIR"
 
-if [ "$MODE" = ram ]; then
+if [ "$MODE" = ram ] || [ "$MODE" = unlock ]; then
     stage "$RAM_IMAGE" cuimage-test.bin
 else
     stage "$UPD" sonos-1-16-3-0.9.upd
@@ -262,11 +271,23 @@ fi
 # --- 5. dnsmasq (foreground child; the trap stops it on Ctrl-C) --------
 echo
 echo "dnsmasq starting (TFTP + DHCP on $IFACE) — Ctrl-C tears everything down"
-if [ "$MODE" = ram ]; then
+if [ "$MODE" = ram ] || [ "$MODE" = unlock ]; then
     echo "RAM-only: serving cuimage-test.bin; no update files or certificates"
 else
     echo "WARNING: update images are being served; a power cycle will flash the unit"
     echo "watch for: RRQ <mac>.cert / RRQ sonos-1-16-3-0.9.upd"
+fi
+if [ "$MODE" = unlock ]; then
+    echo
+    echo "STOCK UNLOCK: at the U-Boot prompt, run _recoverme (version must be 1-16-3-0.9)"
+    c++ -std=c++17 -O2 -Wall -Wextra -pedantic \
+        "$REPO/tools/bench/uboot-ram-unlock.cpp" -o "$WORKDIR/uboot-ram-unlock" || exit 1
+    "$WORKDIR/uboot-ram-unlock" || exit 1
+    echo
+    echo "Unlocked in RAM. Now run: tftpboot 400000 cuimage-test.bin; go 400000"
+    echo "Starting the normal RAM-only TFTP server; do not reset before 'go'."
+    echo "For a permanent install instead: stop with Ctrl-C, use --flash <mac>, and"
+    echo "run _recoverme without resetting; the cert bypass is now enabled in RAM."
 fi
 # --conf-file=/dev/null: a tftp-root line in /etc/dnsmasq.conf must not apply.
 dnsmasq --conf-file=/dev/null --no-daemon --port=0 --enable-tftp --tftp-root="$TFTPDIR" \

@@ -118,8 +118,8 @@ scripts; `wembley-manager-cli --help` lists its commands and `COMMAND --help` ex
 - `make-upd`: packs the partition table, a kernel and a root filesystem into the update
   file the unit's loader installs (see [install.md](install.md)); `make-ptable` writes the
   table alone;
-- `patch-nor` and `check-nor`: patch a dump of the unit's NOR and check a dump or readback
-  ([install.md](install.md));
+- `patch-nor` and `check-nor`: patch a dump of the unit's NOR and check a dump or readback for
+  the [legacy fallback](nor-flash.md);
 - `check-image`: the safe-initramfs check;
 - `compare` and `flash --yes`: a unit's kernel and rootfs slots over SSH. `flash` writes
   only the blocks that differ; `--all-blocks` rewrites every block of the images. A block that
@@ -148,7 +148,14 @@ The amplifier's state machine and its executor (`tools/audio/amp_state.c`, `amp_
 are plain C shared by the kernel driver and these tests; [hardware.md](hardware.md#amplifier-sequence)
 describes the sequence.
 
-Two more run on their own:
+The stock-loader RAM unlock has its own offline protocol and payload test:
+
+```
+c++ -std=c++17 -O2 tools/bench/uboot-ram-unlock.cpp -o out/uboot-ram-unlock
+out/uboot-ram-unlock --self-test
+```
+
+Two more tests run on their own:
 
 ```
 tools/snapcast/test-clock-steer.sh      # both need the sources fetched by build-snapclient.sh
@@ -167,5 +174,5 @@ tools/snapcast/test-mixer-events.sh     # and this one libasan and the ALSA head
 | `tools/snapcast/`, `tools/wifi/` | snapclient and wpa_supplicant builds                                                              |
 | `tools/manager/`                 | the maintenance tool: install files, the NOR patch, image checks, updates over SSH                |
 | `tools/flash/`                   | the flash agent the maintenance tool runs on the unit                                             |
-| `tools/bench/`                   | the TFTP/DHCP server for RAM boot and installation                                                |
+| `tools/bench/`                   | the TFTP/DHCP server, stock-loader RAM unlock, RAM boot and installation                          |
 | `buildroot-wembley/`             | the Buildroot configuration of the base root filesystem                                           |

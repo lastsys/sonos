@@ -16,8 +16,10 @@ gen 1, so those may be good candidates for a port: see [Related models](docs/har
 > [safety notes](docs/install.md#safety) before you open it, and don't do this if you aren't used to working on
 > mains equipment.
 >
-> **Converting a unit means desoldering a chip from its board.** You can destroy the unit, and there is no
-> tested way back to the stock firmware. There is no warranty of any kind (see [LICENSE](LICENSE)).
+> **Desoldering is probably obsolete.** The primary install method unlocks the stock boot loader in RAM
+> over TFTP and leaves the NOR chip untouched. You still need to open the unit and connect a serial console,
+> and the install irreversibly replaces the firmware in NAND. The software unlock is offline-tested but not
+> yet verified on hardware. There is no tested way back to stock and no warranty (see [LICENSE](LICENSE)).
 
 ## What works
 
@@ -43,7 +45,7 @@ itself (the Snapcast server takes AirPlay in instead).
 ## How it fits together
 
 ```
-NOR flash:  stock U-Boot 1.1.1, with 9 bytes patched (you do this once, on your own dump)
+NOR flash:  stock U-Boot 1.1.1, unmodified (two instructions patched only in RAM during install)
 NAND flash: blocks 0-15     the unit's factory identity (kept) and the partition table (replaced)
             blocks 16-319   kernel (cuboot wrapper + Linux + device tree)
             blocks 320-991  root filesystem (squashfs)
@@ -54,9 +56,12 @@ NAND flash: blocks 0-15     the unit's factory identity (kept) and the partition
 The boot loader skips bad blocks and moves everything above them along; the kernel and the
 update tool place the partitions the same way, so a few bad blocks don't stop a unit.
 
-The NOR patch makes U-Boot's serial console usable (RAM boot over TFTP) and lets its
-built-in recovery command install an update you serve. From then on the unit boots this
-firmware from NAND, and later updates go over the network.
+The stock TFTP client accepts out-of-order block numbers. `tools/bench/serve-tftp.sh
+--unlock-stock` uses that to patch U-Boot's command-level check and recovery certificate check in
+RAM, without writing NOR or NAND. Its built-in recovery command can then install an update you
+serve. From then on the unmodified loader boots this firmware from NAND, later updates go over the
+network, and no unlock is needed. [The install guide](docs/install.md) is the primary procedure;
+[the old desoldering method](docs/nor-flash.md) remains only as a fallback.
 
 ## Documentation
 
@@ -66,14 +71,15 @@ firmware from NAND, and later updates go over the network.
   host tests.
 - [docs/hardware.md](docs/hardware.md): the board: chips, memory map, interrupts, every GPIO pin, audio and
   the amplifier.
-- [docs/nor-flash.md](docs/nor-flash.md): reading and programming the TSOP-32 boot chip.
+- [docs/nor-flash.md](docs/nor-flash.md): the old TSOP-32 desoldering fallback; probably obsolete.
 - [docs/flash-layout.md](docs/flash-layout.md): the NAND layout and the boot loader's formats.
 
 ## Help wanted
 
-**A clip for the TSOP-32 boot chip.** Today that chip has to be desoldered to convert a unit. A test clip
-that can read and program it on the board would remove the riskiest step, but no suitable one has
-been found or tried. [What to look for, and how to try one safely](docs/nor-flash.md#wanted-a-clip).
+**Verify the no-desoldering install on hardware.** The stock-loader analysis and the offline TFTP
+protocol test are complete, but the RAM unlock and subsequent NAND install still need an end-to-end
+test on a unit. See [the install guide](docs/install.md#1-leave-the-nor-chip-alone) for the exact
+caveats and procedure.
 
 ## State of the build
 
@@ -98,8 +104,9 @@ Keep the units on a network you trust, also because:
 
 - **Updates** are started over SSH, but the images themselves travel unencrypted, and nothing in them is signed.
   Someone who can change the traffic between your PC and the unit could change what is written.
-- After the NOR patch, `_recoverme` installs whatever a TFTP server at 169.254.2.2 on the same cable offers. It
-  only runs from the serial console, or when the images in NAND don't boot.
+- After the RAM unlock, `_recoverme` installs whatever a TFTP server at 169.254.2.2 on the same
+  cable offers. The unlock requires the serial console; recovery also runs by itself when the images
+  in NAND don't boot, so don't leave update files served on a bench cable.
 - Music from the Snapcast server and log messages to a syslog server aren't encrypted either.
 - The Wi-Fi passphrase is stored on the unit as plain text.
 - Units get the time from `pool.ntp.org`, unless you set `NTP_SERVER`.
@@ -122,7 +129,7 @@ GPL-3.0 (see [LICENSE](LICENSE)), except:
 
 Outside `kernel-overlay/`, a file without an SPDX line is GPL-3.0.
 
-This repository holds no Sonos code, firmware, keys or certificates, and nothing here gives access to Sonos's
-services. It is for running your own software on hardware you own. The NOR patch is applied by
-the maintenance tool (`wembley-manager-cli patch-nor`, `tools/manager/`) to a dump you read
-from your own unit. Rules on modifying devices differ between countries.
+This repository holds no stock firmware images, per-unit keys or certificates, and nothing here
+gives access to Sonos's services. The RAM-unlock tool carries two small U-Boot instruction fragments
+needed to patch the running loader; it has no per-unit data. It is for running your own software on
+hardware you own. Rules on modifying devices differ between countries.

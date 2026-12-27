@@ -1,10 +1,14 @@
-# Reading and programming the NOR chip
+# Reading and programming the NOR chip (legacy fallback)
+
+> **This is the old conversion method and is probably obsolete.** Use the primary
+> [TFTP RAM-unlock procedure](install.md) instead. It leaves the NOR untouched and needs no
+> programmer or desoldering. The instructions below remain for recovery, research, and units where
+> the software method fails.
 
 U-Boot sits in a small parallel NOR flash in a **TSOP-32** package on the **back of the
 main board**. The NAND flash is on the back too: it is the larger TSOP-48 chip, and is not the one to take
-off. Converting a unit means changing 9 bytes in the NOR chip, once. Today that means taking
-the chip off the board. **A test clip that makes the soldering unnecessary is the improvement this
-project needs most**: see [Wanted: a clip](#wanted-a-clip).
+off. The old conversion changed 9 bytes in the NOR chip, once, which meant taking the chip off the
+board. An in-circuit test clip was investigated as another possibility; see [Wanted: a clip](#wanted-a-clip).
 
 ## The chip
 
@@ -135,10 +139,11 @@ mean that it worked.
 
 ## Wanted: a clip
 
-Desoldering is the hardest and riskiest step of a conversion. A clip that grips the chip on the board
-could replace it: unplug the unit, clip on, read, program, verify. **No suitable clip has been found
-or tried yet, and programming the chip on the board is untested.** If you try one, please report it,
-whether it works or not.
+Desoldering was the hardest and riskiest step of the old conversion. A clip that grips the chip on
+the board could replace it for this fallback: unplug the unit, clip on, read, program, verify. **No
+suitable clip has been found or tried yet, and programming the chip on the board is untested.** It
+is no longer needed for the primary software method, but if you try one for the fallback, please
+report whether it works.
 
 **What to look for**
 - A test clip for **TSOP-32, 8 x 14 mm, 0.5 mm pitch**. Clips for the longer 8 x 20 mm
