@@ -113,10 +113,11 @@ don't use this tool on another one. Note the 12 hexadecimal characters in `My ce
 
 The server answers with three TFTP DATA packets. Two out-of-order blocks change the command-level
 branch and the certificate-comparison branch in RAM only. `_recoverme` should then print `bad cert
-size`: that is expected, and happens before any flash write. The script reports the final ACK and
-starts the ordinary RAM-only TFTP server. Until the next reset, `tftpboot`, `go`, `printenv`,
-`setenv`, `bootp` and `reset` are enabled, and `_recoverme` accepts the install server's placeholder
-certificate.
+size`: that is expected, and happens before any flash write. The script confirms delivery, or warns
+that the final ACK was not received, and starts the ordinary RAM-only TFTP server. In the latter
+case, continue only if `_recoverme` reported the expected size error or `printenv` works. Until the
+next reset, `tftpboot`, `go`, `printenv`, `setenv`, `bootp` and `reset` are enabled, and
+`_recoverme` accepts the install server's placeholder certificate.
 
 For a kernel test without writing anything, run:
 

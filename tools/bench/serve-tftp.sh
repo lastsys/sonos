@@ -284,10 +284,12 @@ if [ "$MODE" = unlock ]; then
         "$REPO/tools/bench/uboot-ram-unlock.cpp" -o "$WORKDIR/uboot-ram-unlock" || exit 1
     "$WORKDIR/uboot-ram-unlock" || exit 1
     echo
-    echo "Unlocked in RAM. Now run: tftpboot 400000 cuimage-test.bin; go 400000"
+    echo "Unlock exchange finished. If _recoverme reported bad cert size, now run:"
+    echo "  tftpboot 400000 cuimage-test.bin; go 400000"
+    echo "If it did not, stop and retry the unlock instead of booting or flashing."
     echo "Starting the normal RAM-only TFTP server; do not reset before 'go'."
     echo "For a permanent install instead: stop with Ctrl-C, use --flash <mac>, and"
-    echo "run _recoverme without resetting; the cert bypass is now enabled in RAM."
+    echo "run _recoverme without resetting; the cert bypass should now be enabled in RAM."
 fi
 # --conf-file=/dev/null: a tftp-root line in /etc/dnsmasq.conf must not apply.
 dnsmasq --conf-file=/dev/null --no-daemon --port=0 --enable-tftp --tftp-root="$TFTPDIR" \

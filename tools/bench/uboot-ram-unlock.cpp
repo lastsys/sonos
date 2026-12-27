@@ -15,7 +15,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -167,43 +169,113 @@ bool receive_packet(int fd, Endpoint *peer, std::vector<std::uint8_t> *packet) {
     return true;
 }
 
-int serve_unlock(const char *ip, std::uint16_t port) {
+struct ServerOptions {
+    int retry_ms = 1000;
+    int max_retries = 20;
+    int overall_timeout_ms = 120000;
+    int final_grace_ms = 1500;
+    bool quiet = false;
+};
+
+using Clock = std::chrono::steady_clock;
+using Milliseconds = std::chrono::milliseconds;
+
+int remaining_ms(Clock::time_point deadline) {
+    auto left = std::chrono::duration_cast<Milliseconds>(deadline - Clock::now()).count();
+    return left > 0 ? static_cast<int>(std::min<long long>(left, 1000000)) : 0;
+}
+
+int serve_unlock(const char *ip, std::uint16_t port, const ServerOptions &options = {},
+                 std::atomic<std::uint16_t> *bound_port = nullptr) {
     int request = open_bound_socket(ip, port);
     if (request < 0)
         return 1;
+    int transfer = -1;
+    auto finish = [&](int rc) {
+        if (transfer >= 0)
+            close(transfer);
+        close(request);
+        return rc;
+    };
 
+    if (bound_port) {
+        sockaddr_in actual{};
+        socklen_t len = sizeof(actual);
+        if (getsockname(request, reinterpret_cast<sockaddr *>(&actual), &len) < 0)
+            return finish(1);
+        bound_port->store(ntohs(actual.sin_port));
+    }
+
+    const auto deadline = Clock::now() + Milliseconds(options.overall_timeout_ms);
     Endpoint client{};
     std::vector<std::uint8_t> packet;
-    std::printf("waiting for _recoverme's TFTP request on %s:%u (RAM only, no flash writes)\n", ip, port);
-    std::fflush(stdout);
-    while (!receive_packet(request, &client, &packet)) {
-        std::perror("recvfrom");
-        close(request);
-        return 1;
-    }
-    if (packet.size() < 4 || get16(packet.data()) != 1) {
-        std::fprintf(stderr, "first UDP packet was not a TFTP read request\n");
-        close(request);
-        return 1;
+    if (!options.quiet) {
+        std::printf("waiting for _recoverme's TFTP request on %s:%u (RAM only, no flash writes)\n",
+                    ip, static_cast<unsigned>(bound_port ? bound_port->load() : port));
+        std::fflush(stdout);
     }
 
-    int transfer = open_bound_socket(ip, 0);
-    if (transfer < 0) {
-        close(request);
-        return 1;
+    // The initial wait is bounded too, which makes a failed self-test unable to
+    // leave its server thread blocked forever.
+    while (true) {
+        int left = remaining_ms(deadline);
+        if (left == 0) {
+            std::fprintf(stderr, "timed out waiting for a TFTP request\n");
+            return finish(1);
+        }
+        pollfd pfd{request, POLLIN, 0};
+        int rc = poll(&pfd, 1, std::min(left, 200));
+        if (rc < 0 && errno != EINTR) {
+            std::perror("poll");
+            return finish(1);
+        }
+        if (rc > 0 && (pfd.revents & POLLIN) && receive_packet(request, &client, &packet)) {
+            if (packet.size() >= 4 && get16(packet.data()) == 1)
+                break;
+        }
     }
+
+    transfer = open_bound_socket(ip, 0);
+    if (transfer < 0)
+        return finish(1);
 
     const std::array<std::uint8_t, 512> first{};
     int stage = 1;
     int retries = 0;
-    auto last_send = std::chrono::steady_clock::now() - std::chrono::seconds(2);
-    bool sent_first = false;
-    std::printf("request received; sending blocks 1, %u and %u\n", kExploitBlock, kCertBlock);
-    std::fflush(stdout);
+    bool final_sent = false;
+    auto last_send = Clock::now() - Milliseconds(options.retry_ms);
+    auto final_sent_at = Clock::time_point{};
+    if (!options.quiet) {
+        std::printf("request received; sending blocks 1, %u and %u\n",
+                    static_cast<unsigned>(kExploitBlock), static_cast<unsigned>(kCertBlock));
+        std::fflush(stdout);
+    }
 
-    while (retries < 20) {
-        auto now = std::chrono::steady_clock::now();
-        if (now - last_send >= std::chrono::seconds(1)) {
+    auto succeed = [&](bool acknowledged) {
+        if (!options.quiet) {
+            std::printf("unlock %s: console commands and the recovery cert bypass were sent.\n"
+                        "_recoverme should report bad cert size; that is expected and no flash\n"
+                        "write followed. Both patches last until reset.\n",
+                        acknowledged ? "acknowledged" : "sent, final ACK not received (unconfirmed)");
+            if (!acknowledged)
+                std::printf("Continue only if _recoverme reports bad cert size or printenv works.\n");
+        }
+        return finish(0);
+    };
+
+    while (remaining_ms(deadline) > 0) {
+        const auto now = Clock::now();
+        if (stage == 3 && final_sent) {
+            // U-Boot sends the last ACK just before leaving its network loop.
+            // If that ACK is lost, retransmitting DATA cannot elicit another.
+            // Treat the final ACK as confirmation, not as a requirement.
+            if (now - final_sent_at >= Milliseconds(options.final_grace_ms))
+                return succeed(false);
+        } else if (now - last_send >= Milliseconds(options.retry_ms)) {
+            if (retries >= options.max_retries) {
+                std::fprintf(stderr, "TFTP exchange did not complete at stage %d\n", stage);
+                return finish(1);
+            }
             const auto &data = stage == 1
                 ? data_packet(1, first.data(), first.size())
                 : stage == 2
@@ -211,23 +283,21 @@ int serve_unlock(const char *ip, std::uint16_t port) {
                     : data_packet(kCertBlock, kCertPayload.data(), kCertPayload.size());
             if (!send_packet(transfer, client, data)) {
                 std::perror("sendto");
-                close(transfer);
-                close(request);
-                return 1;
+                return finish(1);
             }
-            if (stage == 1)
-                sent_first = true;
+            if (stage == 3) {
+                final_sent = true;
+                final_sent_at = now;
+            }
             last_send = now;
             ++retries;
         }
 
         pollfd fds[2] = {{request, POLLIN, 0}, {transfer, POLLIN, 0}};
-        int rc = poll(fds, 2, 200);
+        int rc = poll(fds, 2, std::min(remaining_ms(deadline), 50));
         if (rc < 0 && errno != EINTR) {
             std::perror("poll");
-            close(transfer);
-            close(request);
-            return 1;
+            return finish(1);
         }
         if (rc <= 0)
             continue;
@@ -238,81 +308,132 @@ int serve_unlock(const char *ip, std::uint16_t port) {
             if (packet.size() >= 4 && get16(packet.data()) == 1) {
                 stage = 1;
                 retries = 0;
-                last_send = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+                final_sent = false;
+                last_send = Clock::now() - Milliseconds(options.retry_ms);
             }
         }
         if ((fds[1].revents & POLLIN) && receive_packet(transfer, &client, &packet)) {
             if (packet.size() == 4 && get16(packet.data()) == 4) {
                 std::uint16_t ack = get16(packet.data() + 2);
-                if (stage == 1 && sent_first && ack == 1) {
+                if (stage == 1 && ack == 1) {
                     stage = 2;
                     retries = 0;
-                    last_send = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+                    last_send = Clock::now() - Milliseconds(options.retry_ms);
                 } else if (stage == 2 && ack == kExploitBlock) {
                     stage = 3;
                     retries = 0;
-                    last_send = std::chrono::steady_clock::now() - std::chrono::seconds(2);
-                } else if (stage == 3 && ack == kCertBlock) {
-                    std::printf("unlock acknowledged: console commands and the recovery cert bypass are\n"
-                                "enabled until reset. _recoverme should now report bad cert size; that\n"
-                                "is expected and no certificate or flash write followed.\n");
-                    close(transfer);
-                    close(request);
-                    return 0;
+                    last_send = Clock::now() - Milliseconds(options.retry_ms);
+                } else if (stage == 3 && final_sent && ack == kCertBlock) {
+                    return succeed(true);
                 }
             }
         }
     }
 
-    std::fprintf(stderr, "TFTP exchange did not complete; nothing was written to flash\n");
-    close(transfer);
-    close(request);
-    return 1;
+    std::fprintf(stderr, "TFTP exchange timed out\n");
+    return finish(1);
 }
 
-int self_test_client(std::uint16_t port) {
+struct TestScenario {
+    const char *name;
+    bool duplicate_rrq = false;
+    int lose_data_stage = 0;
+    int lose_ack_stage = 0;
+    bool no_final_ack = false;
+};
+
+int self_test_client(std::uint16_t port, const TestScenario &scenario) {
     int fd = open_bound_socket("127.0.0.1", 0);
     if (fd < 0)
         return 1;
+    auto finish = [&](int rc) { close(fd); return rc; };
     Endpoint server{};
-    if (!make_address("127.0.0.1", port, &server.addr)) {
-        close(fd);
-        return 1;
-    }
+    if (!make_address("127.0.0.1", port, &server.addr))
+        return finish(1);
+
     const char request[] = "\0\1test.cert\0octet\0";
-    std::vector<std::uint8_t> packet(request, request + sizeof(request) - 1);
-    if (!send_packet(fd, server, packet)) {
-        close(fd);
-        return 1;
-    }
+    const std::vector<std::uint8_t> rrq(request, request + sizeof(request) - 1);
+    if (!send_packet(fd, server, rrq))
+        return finish(1);
 
     Endpoint peer{};
+    std::vector<std::uint8_t> packet;
     for (int stage = 1; stage <= 3; ++stage) {
-        pollfd pfd{fd, POLLIN, 0};
-        if (poll(&pfd, 1, 3000) <= 0 || !receive_packet(fd, &peer, &packet)) {
-            std::fprintf(stderr, "self-test: no DATA stage %d\n", stage);
-            close(fd);
-            return 1;
+        const bool duplicate = scenario.duplicate_rrq && stage == 1;
+        const bool retransmit = duplicate || scenario.lose_data_stage == stage ||
+                                scenario.lose_ack_stage == stage;
+        const int copies = retransmit ? 2 : 1;
+        for (int copy = 0; copy < copies; ++copy) {
+            pollfd pfd{fd, POLLIN, 0};
+            if (poll(&pfd, 1, 2000) <= 0 || !receive_packet(fd, &peer, &packet)) {
+                std::fprintf(stderr, "%s: no DATA stage %d copy %d\n", scenario.name, stage, copy);
+                return finish(1);
+            }
+            const std::uint16_t want_block = stage == 1 ? 1 : stage == 2 ? kExploitBlock : kCertBlock;
+            const std::size_t want_size = stage == 1 ? 516 : stage == 2 ? 4 + kDispatcherPayload.size()
+                                                                       : 4 + kCertPayload.size();
+            const bool bad_payload = packet.size() == want_size && (stage == 2
+                ? std::memcmp(packet.data() + 4, kDispatcherPayload.data(), kDispatcherPayload.size()) != 0
+                : stage == 3 && std::memcmp(packet.data() + 4, kCertPayload.data(), kCertPayload.size()) != 0);
+            if (packet.size() != want_size || get16(packet.data()) != 3 ||
+                get16(packet.data() + 2) != want_block || bad_payload) {
+                std::fprintf(stderr, "%s: bad DATA stage %d copy %d\n", scenario.name, stage, copy);
+                return finish(1);
+            }
+            if (copy == 0 && duplicate) {
+                if (!send_packet(fd, server, rrq))
+                    return finish(1);
+            }
+            // With lost DATA, no ACK goes out and the server must retransmit.
+            // With lost ACK, the client receives the retry before ACKing. The
+            // real loader also retransmits its ACK on its own timeout.
         }
-        std::uint16_t want_block = stage == 1 ? 1 : stage == 2 ? kExploitBlock : kCertBlock;
-        std::size_t want_size = stage == 1 ? 516 : stage == 2 ? 4 + kDispatcherPayload.size()
-                                                              : 4 + kCertPayload.size();
-        bool bad_payload = packet.size() == want_size && (stage == 2
-            ? std::memcmp(packet.data() + 4, kDispatcherPayload.data(), kDispatcherPayload.size()) != 0
-            : stage == 3 && std::memcmp(packet.data() + 4, kCertPayload.data(), kCertPayload.size()) != 0);
-        if (packet.size() != want_size || get16(packet.data()) != 3 ||
-            get16(packet.data() + 2) != want_block || bad_payload) {
-            std::fprintf(stderr, "self-test: bad DATA stage %d\n", stage);
-            close(fd);
-            return 1;
-        }
-        if (!send_packet(fd, peer, ack_packet(want_block))) {
-            close(fd);
-            return 1;
-        }
+        if (stage == 3 && scenario.no_final_ack)
+            return finish(0);
+        const std::uint16_t block = stage == 1 ? 1 : stage == 2 ? kExploitBlock : kCertBlock;
+        if (!send_packet(fd, peer, ack_packet(block)))
+            return finish(1);
     }
-    close(fd);
+    return finish(0);
+}
+
+int run_scenario(const TestScenario &scenario) {
+    std::atomic<std::uint16_t> port{0};
+    std::atomic<bool> done{false};
+    int server_result = 1;
+    ServerOptions options;
+    options.retry_ms = 40;
+    options.max_retries = 5;
+    options.overall_timeout_ms = 2000;
+    options.final_grace_ms = 80;
+    options.quiet = true;
+    std::thread server([&] {
+        server_result = serve_unlock("127.0.0.1", 0, options, &port);
+        done.store(true);
+    });
+
+    for (int i = 0; i < 200 && port.load() == 0 && !done.load(); ++i)
+        std::this_thread::sleep_for(Milliseconds(5));
+    int client_result = port.load() == 0 ? 1 : self_test_client(port.load(), scenario);
+    server.join();   // Bounded by options.overall_timeout_ms even after a client failure.
+    if (client_result || server_result) {
+        std::fprintf(stderr, "%s: FAILED (server=%d client=%d)\n",
+                     scenario.name, server_result, client_result);
+        return 1;
+    }
+    std::printf("  PASS %s\n", scenario.name);
     return 0;
+}
+
+template <std::size_t N>
+std::uint64_t payload_fingerprint(const std::array<std::uint8_t, N> &payload) {
+    // FNV-1a 64, used as a regression fingerprint for every payload byte.
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (std::uint8_t byte : payload) {
+        hash ^= byte;
+        hash *= 0x100000001b3ULL;
+    }
+    return hash;
 }
 
 int self_test() {
@@ -332,18 +453,28 @@ int self_test() {
     static_assert(cert_start + kCertPayload.size() < kRamEnd, "cert write exceeds RAM");
     static_assert(kBranchAddress == 0x01fe4000 + 0x5718, "wrong relocated address");
     static_assert(kCertBranchAddress == 0x01fe4000 + 0xae4c, "wrong relocated cert address");
+    static_assert(kLoadAddress + (kCertBlock - 1u) * 512u + kCertPayload.size() == 0x01feee50,
+                  "wrong final write address");
 
-    constexpr std::uint16_t port = 39069;
-    int server_result = 1;
-    std::thread server([&] { server_result = serve_unlock("127.0.0.1", port); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    int client_result = self_test_client(port);
-    server.join();
-    if (client_result || server_result) {
-        std::fprintf(stderr, "self-test FAILED (server=%d client=%d)\n", server_result, client_result);
+    // Independently recorded after comparing every byte with the stock dump.
+    if (payload_fingerprint(kDispatcherPayload) != 0x430d0db77d51af74ULL ||
+        payload_fingerprint(kCertPayload) != 0xf6d99732e961383eULL) {
+        std::fprintf(stderr, "full-payload fingerprint mismatch\n");
         return 1;
     }
-    std::printf("self-test passed: three DATA writes, exact payloads, ACK handling and RAM bounds\n");
+
+    const TestScenario scenarios[] = {
+        {"normal exchange"},
+        {"duplicate RRQ restarts block 1", true},
+        {"lost DATA is retransmitted", false, 2},
+        {"lost intermediate ACK is recovered", false, 0, 2},
+        {"missing final ACK is unconfirmed success", false, 0, 0, true},
+    };
+    for (const auto &scenario : scenarios)
+        if (run_scenario(scenario) != 0)
+            return 1;
+    std::printf("self-test passed: full payload fingerprints, bounded ephemeral-port servers,\n"
+                "three DATA writes, duplicate RRQ, DATA/ACK loss and final-ACK-loss handling\n");
     return 0;
 }
 

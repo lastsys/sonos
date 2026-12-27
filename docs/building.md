@@ -148,7 +148,9 @@ The amplifier's state machine and its executor (`tools/audio/amp_state.c`, `amp_
 are plain C shared by the kernel driver and these tests; [hardware.md](hardware.md#amplifier-sequence)
 describes the sequence.
 
-The stock-loader RAM unlock has its own offline protocol and payload test:
+The stock-loader RAM unlock has its own offline protocol and payload test. It checks every payload
+byte, uses bounded servers on ephemeral ports, and exercises duplicate requests, lost DATA and ACKs,
+including a lost final ACK:
 
 ```
 c++ -std=c++17 -O2 tools/bench/uboot-ram-unlock.cpp -o out/uboot-ram-unlock
